@@ -307,9 +307,10 @@ type Orchestration struct {
 	// failedChildren holds the creation event IDs of sub-orchestrations whose
 	// failure is in this dispatch's history, so their CLIENT span was exported.
 	failedChildren map[int32]struct{}
-	timers      map[int32]createdTimer
-	sentEvents  map[int32]pendingSpan
-	pending     []pendingSpan
+	timers         map[int32]createdTimer
+	sentEvents     map[int32]pendingSpan
+	acceptedSends  map[int32]struct{}
+	pending        []pendingSpan
 
 	logicalOnce sync.Once
 	logical     trace.SpanContext
@@ -327,14 +328,20 @@ func (t *Tracer) StartOrchestration(
 	eventLists ...[]*protos.HistoryEvent,
 ) *Orchestration {
 	o := &Orchestration{
-		tracer:     t,
-		instanceID: instanceID,
-		scheduled:  make(map[int32]scheduledTask),
-		timers:     make(map[int32]createdTimer),
-		sentEvents: make(map[int32]pendingSpan),
+		tracer:        t,
+		instanceID:    instanceID,
+		scheduled:     make(map[int32]scheduledTask),
+		timers:        make(map[int32]createdTimer),
+		sentEvents:    make(map[int32]pendingSpan),
+		acceptedSends: make(map[int32]struct{}),
 	}
 	for _, events := range eventLists {
 		for _, event := range events {
+			// An acknowledgement proves acceptance even when the turn budget
+			// prevents the replay engine from consuming it in this dispatch.
+			if event.GetEventSent() != nil {
+				o.acceptedSends[event.EventId] = struct{}{}
+			}
 			if started := event.GetExecutionStarted(); started != nil {
 				o.started = true
 				o.name = started.GetName()
@@ -721,6 +728,9 @@ func (o *Orchestration) Emit(response *protos.OrchestratorResponse) {
 		if sent := action.GetSendEvent(); sent != nil {
 			span, ok := o.sentEvents[action.Id]
 			if !ok {
+				if _, accepted := o.acceptedSends[action.Id]; accepted {
+					continue
+				}
 				span = o.eventSpan(sent.GetName(), sent.GetInstance().GetInstanceId())
 			}
 			o.pending = append(o.pending, span)
