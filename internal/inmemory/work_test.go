@@ -2,8 +2,11 @@ package inmemory
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -12,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -445,6 +449,57 @@ func TestRewindWorkItemStreamsLargeHistory(t *testing.T) {
 	require.NotNil(t, request.NewEvents[0].GetOrchestratorStarted())
 	require.NotNil(t, request.NewEvents[1].GetExecutionRewound())
 	require.Equal(t, inst.executionID, request.GetExecutionId().GetValue())
+}
+
+func TestRewindWorkItemSizeBoundary(t *testing.T) {
+	for _, extra := range []int{0, 1} {
+		t.Run(fmt.Sprintf("limit+%d", extra), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := NewServer()
+				defer s.Close()
+				inst := s.newInstanceLocked("id", "orchestrator", nil, nil, nil, nil, nil, nil)
+				inst.history = []*protos.HistoryEvent{inst.pending[0]}
+				s.completeLocked(inst, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, nil, failureDetails("failure", "boom"))
+				history := slices.Clone(inst.history)
+				failure := inst.failure
+				completedAt := inst.completedAt
+				reason := wrapperspb.String(strings.Repeat("x", maxOrchestrationWorkItemSize))
+				rewind := newRewindEvent(reason, nil)
+				envelope := &protos.WorkItem{
+					Request: &protos.WorkItem_OrchestratorRequest{OrchestratorRequest: &protos.OrchestratorRequest{
+						InstanceId:               inst.id,
+						ExecutionId:              wrapperspb.String(inst.executionID),
+						NewEvents:                []*protos.HistoryEvent{helpers.NewOrchestratorStartedEvent(), rewind},
+						RequiresHistoryStreaming: true,
+						EntityParameters:         &protos.OrchestratorEntityParameters{EntityMessageReorderWindow: durationpb.New(0)},
+					}},
+					CompletionToken: newID(),
+				}
+				targetSize := maxOrchestrationWorkItemSize + extra
+				reason.Value = reason.Value[:len(reason.Value)-(proto.Size(envelope)-targetSize)]
+				require.Equal(t, targetSize, proto.Size(envelope))
+				request := &protos.RewindInstanceRequest{InstanceId: inst.id, Reason: reason}
+				require.LessOrEqual(t, proto.Size(request), maxMessageSize)
+
+				_, err := s.RewindInstance(t.Context(), request)
+				if extra > 0 {
+					require.Equal(t, codes.InvalidArgument, status.Code(err))
+					require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, inst.status)
+					require.Equal(t, history, inst.history)
+					require.Same(t, failure, inst.failure)
+					require.Equal(t, completedAt, inst.completedAt)
+					require.Nil(t, inst.rewind)
+					return
+				}
+				require.NoError(t, err)
+				item := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+				require.NotNil(t, item)
+				require.Equal(t, targetSize, proto.Size(item))
+				require.True(t, item.GetOrchestratorRequest().GetRequiresHistoryStreaming())
+				require.NotNil(t, item.GetOrchestratorRequest().GetEntityParameters())
+			})
+		})
+	}
 }
 
 func TestRewindRejectsOversizedWorkItem(t *testing.T) {
