@@ -396,7 +396,13 @@ func (s *Server) terminateLocked(inst *instance, reason *wrapperspb.StringValue,
 	terminated := helpers.NewExecutionTerminatedEvent(reason, recursive)
 	if len(inst.history) == 0 && !inst.leased && len(inst.pending) > 0 {
 		// The orchestrator never ran, so complete the termination without a worker.
-		inst.history = append(inst.history, inst.pending[0], terminated)
+		for _, event := range inst.pending {
+			if event.GetExecutionStarted() != nil {
+				inst.history = append(inst.history, event)
+				break
+			}
+		}
+		inst.history = append(inst.history, terminated)
 		s.completeLocked(inst, protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED, reason, nil)
 		return
 	}
