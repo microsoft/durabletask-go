@@ -38,6 +38,8 @@
 // [New] also reports with [testing.TB.Log].
 // An entity batch whose result exceeds 4 MiB isn't applied, and its calls fail
 // with the non-retriable error type EntityResultTooLarge.
+// Entity query pages contain at most 100 entries and 64 MiB of serialized data;
+// follow the continuation token to retrieve the remaining entities.
 package durabletasktest
 
 import (

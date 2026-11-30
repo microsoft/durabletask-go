@@ -523,6 +523,7 @@ func TestQueryEntitiesResumesAfterLastReturnedEntity(t *testing.T) {
 	for _, key := range []string{"a", "b", "c"} {
 		s.getOrCreateEntityLocked("@counter@"+key, "counter").state = wrapperspb.String("1")
 	}
+
 	s.mu.Unlock()
 
 	query := func(token *wrapperspb.StringValue) *protos.QueryEntitiesResponse {
@@ -557,5 +558,57 @@ func TestQueryEntitiesResumesAfterLastReturnedEntity(t *testing.T) {
 			ContinuationToken: wrapperspb.String(token),
 		}})
 		assert.Equal(t, codes.InvalidArgument, status.Code(err), "token %q", token)
+	}
+}
+
+func TestQueryEntitiesBoundsPages(t *testing.T) {
+	tests := []struct {
+		name      string
+		count     int
+		stateSize int
+		firstPage int
+		pageSize  int32
+	}{
+		{"large states", 22, 3 << 20, 21, 0},
+		{"metadata and cursor overhead", 3, maxEntityQueryResponseBytes / 2, 1, 0},
+		{"entry cap", defaultQueryPageSize + 2, 1, defaultQueryPageSize, 10000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewServer()
+			defer s.Close()
+			state := wrapperspb.String(strings.Repeat("x", tt.stateSize))
+			var want []string
+			for i := range tt.count {
+				id := "@counter@" + strconv.Itoa(1000+i)
+				s.getOrCreateEntityLocked(id, "counter").state = state
+				want = append(want, id)
+			}
+			query := &protos.EntityQuery{IncludeState: true, PageSize: wrapperspb.Int32(tt.pageSize)}
+			var got []string
+			for page := 0; ; page++ {
+				require.Less(t, page, tt.count)
+				resp, err := s.QueryEntities(context.Background(), &protos.QueryEntitiesRequest{Query: query})
+				require.NoError(t, err)
+				require.NotEmpty(t, resp.GetEntities())
+				require.LessOrEqual(t, proto.Size(resp), maxEntityQueryResponseBytes)
+				require.LessOrEqual(t, len(resp.Entities), defaultQueryPageSize)
+				if page == 0 {
+					require.Len(t, resp.Entities, tt.firstPage)
+				}
+				for _, e := range resp.Entities {
+					got = append(got, e.GetInstanceId())
+					require.Equal(t, state.GetValue(), e.GetSerializedState().GetValue())
+				}
+				query.ContinuationToken = resp.GetContinuationToken()
+				if query.ContinuationToken == nil {
+					break
+				}
+				cursor, ok := decodeEntityCursor(query.ContinuationToken.GetValue())
+				require.True(t, ok)
+				require.Equal(t, got[len(got)-1], cursor)
+			}
+			require.Equal(t, want, got, "pagination must neither skip nor duplicate entities")
+		})
 	}
 }

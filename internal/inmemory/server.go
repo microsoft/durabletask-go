@@ -35,6 +35,8 @@ const (
 	defaultQueryPageSize         = 100
 	maxOrchestrationWorkItemSize = 4 << 20
 	maxHistoryChunkSize          = 4 << 20
+	// Match the test host client's receive limit, including metadata and cursor.
+	maxEntityQueryResponseBytes = 64 << 20
 
 	// defaultMaxEntityWorkItemBytes matches the 4 MiB message limit of DTS.
 	defaultMaxEntityWorkItemBytes = maxMessageSize

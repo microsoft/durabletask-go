@@ -711,6 +711,7 @@ func (s *Server) GetEntity(_ context.Context, req *protos.GetEntityRequest) (*pr
 // QueryEntities returns entities that match a query, ordered by instance ID.
 // The continuation token encodes the last returned instance ID, so a query
 // resumes after it even if entities are added or removed between pages.
+// Pages contain at most defaultQueryPageSize entries and 64 MiB of serialized data.
 func (s *Server) QueryEntities(_ context.Context, req *protos.QueryEntitiesRequest) (*protos.QueryEntitiesResponse, error) {
 	query := req.GetQuery()
 	var cursor string
@@ -721,7 +722,7 @@ func (s *Server) QueryEntities(_ context.Context, req *protos.QueryEntitiesReque
 		}
 	}
 	pageSize := int(query.GetPageSize().GetValue())
-	if pageSize <= 0 {
+	if pageSize <= 0 || pageSize > defaultQueryPageSize {
 		pageSize = defaultQueryPageSize
 	}
 
@@ -750,12 +751,28 @@ func (s *Server) QueryEntities(_ context.Context, req *protos.QueryEntitiesReque
 	slices.SortFunc(matches, func(a, b *entity) int { return cmp.Compare(a.id, b.id) })
 
 	resp := &protos.QueryEntitiesResponse{}
-	if len(matches) > pageSize {
-		matches = matches[:pageSize]
-		resp.ContinuationToken = wrapperspb.String(encodeEntityCursor(matches[pageSize-1].id))
-	}
-	for _, e := range matches {
-		resp.Entities = append(resp.Entities, e.metadata(query.GetIncludeState()))
+	size := 0
+	for i, e := range matches {
+		metadata := e.metadata(query.GetIncludeState())
+		// QueryEntitiesResponse.entities is repeated field 1.
+		entrySize := protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(metadata))
+		var token *wrapperspb.StringValue
+		if i+1 < len(matches) {
+			token = wrapperspb.String(encodeEntityCursor(e.id))
+		}
+		tokenSize := proto.Size(&protos.QueryEntitiesResponse{ContinuationToken: token})
+		if size+entrySize+tokenSize > maxEntityQueryResponseBytes {
+			if len(resp.Entities) == 0 {
+				return nil, status.Errorf(codes.ResourceExhausted, "entity %q exceeds the entity query response size limit", e.id)
+			}
+			break
+		}
+		resp.Entities = append(resp.Entities, metadata)
+		resp.ContinuationToken = token
+		size += entrySize
+		if len(resp.Entities) == pageSize {
+			break
+		}
 	}
 	return resp, nil
 }
