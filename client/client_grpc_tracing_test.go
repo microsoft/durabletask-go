@@ -157,7 +157,8 @@ func TestClientTracingOptionFailuresMarkSpansAsErrors(t *testing.T) {
 	client := newTracedClient(fake, WithTracerProvider(provider))
 	unserializable := make(chan int)
 
-	_, err := client.ScheduleNewOrchestration(context.Background(), "Orch", api.WithInput(unserializable))
+	_, err := client.ScheduleNewOrchestration(context.Background(), "Orch",
+		api.WithInstanceID("input-id"), api.WithVersion("2.0"), api.WithInput(unserializable))
 	require.ErrorIs(t, err, api.ErrInvalidArgument)
 	_, err = client.ScheduleNewOrchestration(context.Background(), "Orch", api.WithInstanceID("@counter@key"))
 	require.ErrorIs(t, err, api.ErrInvalidArgument)
@@ -169,10 +170,12 @@ func TestClientTracingOptionFailuresMarkSpansAsErrors(t *testing.T) {
 	for _, span := range spans {
 		require.Equal(t, trace.SpanKindProducer, span.SpanKind(), span.Name())
 		require.Equal(t, codes.Error, span.Status().Code, span.Name())
+		require.Contains(t, span.Status().Description, "failed to configure")
 		require.Len(t, span.Events(), 1)
 		require.Equal(t, "exception", span.Events()[0].Name)
 	}
-	require.Equal(t, "create_orchestration:Orch", spans[0].Name())
+	require.Equal(t, "create_orchestration:Orch@(2.0)", spans[0].Name())
+	require.Equal(t, "input-id", spanAttribute(spans[0], "durabletask.task.instance_id"))
 	require.Equal(t, "create_orchestration:Orch", spans[1].Name())
 	require.Empty(t, spanAttribute(spans[1], "durabletask.task.instance_id"), "no generated ID for a rejected request")
 	require.Equal(t, "orchestration_event:Approved", spans[2].Name())
@@ -182,22 +185,30 @@ func TestClientTracingOptionFailuresMarkSpansAsErrors(t *testing.T) {
 }
 
 func TestClientTracingUnsampledCallerPropagatesProducerContext(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	fake := &tracingSchedulerClient{}
-	client := newTracedClient(fake, WithTracerProvider(provider))
-	caller, _ := newTraceParent(0)
-	ctx := trace.ContextWithRemoteSpanContext(context.Background(), caller)
+	for name, opts := range map[string][]sdktrace.TracerProviderOption{
+		"standard":          nil,
+		"worker-compatible": {tracing.WithIDGenerator(nil), tracing.WithSampler(nil)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(append(opts, sdktrace.WithSpanProcessor(recorder))...)
+			fake := &tracingSchedulerClient{}
+			client := newTracedClient(fake, WithTracerProvider(provider))
+			caller, _ := newTraceParent(0)
+			ctx := trace.ContextWithRemoteSpanContext(context.Background(), caller)
 
-	_, err := client.ScheduleNewOrchestration(ctx, "Orch")
-	require.NoError(t, err)
+			_, err := client.ScheduleNewOrchestration(ctx, "Orch")
+			require.NoError(t, err)
 
-	require.Empty(t, recorder.Ended())
-	propagated := helpers.SpanContextFromTraceContext(fake.start.ParentTraceContext)
-	require.True(t, propagated.IsValid())
-	require.False(t, propagated.IsSampled())
-	require.Equal(t, caller.TraceID(), propagated.TraceID())
-	require.NotEqual(t, caller.SpanID(), propagated.SpanID())
+			require.Empty(t, recorder.Ended())
+			propagated := helpers.SpanContextFromTraceContext(fake.start.ParentTraceContext)
+			require.True(t, propagated.IsValid())
+			require.False(t, propagated.IsSampled())
+			require.Equal(t, caller.TraceID(), propagated.TraceID())
+			require.NotEqual(t, caller.SpanID(), propagated.SpanID())
+			require.Equal(t, caller.TraceState().String(), propagated.TraceState().String())
+		})
+	}
 }
 
 func TestClientTracingParentsWorkerOrchestrationSpan(t *testing.T) {
@@ -262,12 +273,14 @@ func TestClientTracingDisabledKeepsPropagationOnly(t *testing.T) {
 			_, err := client.ScheduleNewOrchestration(ctx, "Orch")
 			require.NoError(t, err)
 			require.Equal(t, wire.GetTraceParent(), fake.start.ParentTraceContext.GetTraceParent())
+			require.Equal(t, wire.GetTraceState().GetValue(), fake.start.ParentTraceContext.GetTraceState().GetValue())
 
-			unsampled, _ := newTraceParent(0)
+			unsampled, unsampledWire := newTraceParent(0)
 			ctx = trace.ContextWithRemoteSpanContext(context.Background(), unsampled)
 			_, err = client.ScheduleNewOrchestration(ctx, "Orch")
 			require.NoError(t, err)
-			require.Nil(t, fake.start.ParentTraceContext)
+			require.Equal(t, unsampledWire.GetTraceParent(), fake.start.ParentTraceContext.GetTraceParent())
+			require.Equal(t, unsampledWire.GetTraceState().GetValue(), fake.start.ParentTraceContext.GetTraceState().GetValue())
 		})
 	}
 }

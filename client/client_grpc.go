@@ -120,8 +120,7 @@ func (c *TaskHubGrpcClient) ScheduleNewOrchestration(ctx context.Context, orches
 	if req.Version == nil && c.defaultVersion != "" {
 		req.Version = wrapperspb.String(c.defaultVersion)
 	}
-	// A failed option, such as an invalid instance ID, leaves the ID unset
-	// rather than tagging the span with a generated ID that was never used.
+	// Do not generate an ID for a request rejected by an option.
 	if req.InstanceId == "" && configErr == nil {
 		u, err := uuid.NewV7()
 		if err == nil {
