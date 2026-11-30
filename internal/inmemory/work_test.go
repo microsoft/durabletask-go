@@ -129,6 +129,52 @@ func TestClosedStreamLeasesAreRedeliveredAndOldTokensRejected(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestTerminationAfterFirstTurnLeaseRecoveryPreservesExecutionStarted(t *testing.T) {
+	for _, recovery := range []string{"stream closed", "abandoned"} {
+		t.Run(recovery, func(t *testing.T) {
+			s := NewServer()
+			defer s.Close()
+			ctx := t.Context()
+
+			_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "id", Name: "orchestrator"})
+			require.NoError(t, err)
+			stream, closeStream := openTestStream(t, s)
+			item := stream.receive(t)
+			var started *protos.HistoryEvent
+			for _, event := range item.GetOrchestratorRequest().GetNewEvents() {
+				if event.GetExecutionStarted() != nil {
+					started = event
+					break
+				}
+			}
+			require.NotNil(t, started)
+			closeStream()
+			if recovery == "abandoned" {
+				s.mu.Lock()
+				item = s.nextWorkItemLocked(nil, 1, workItemLimits{})
+				s.mu.Unlock()
+				require.NotNil(t, item.GetOrchestratorRequest())
+				_, err = s.AbandonTaskOrchestratorWorkItem(ctx, &protos.AbandonOrchestrationTaskRequest{
+					CompletionToken: item.GetCompletionToken(),
+				})
+				require.NoError(t, err)
+			}
+
+			_, err = s.TerminateInstance(ctx, &protos.TerminateRequest{InstanceId: "id"})
+			require.NoError(t, err)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			inst := s.instances["id"]
+			assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED, inst.status)
+			require.Len(t, inst.history, 3)
+			assert.Same(t, started, inst.history[0])
+			assert.Equal(t, inst.executionID, inst.history[0].GetExecutionStarted().GetOrchestrationInstance().GetExecutionId().GetValue())
+			assert.NotNil(t, inst.history[1].GetExecutionTerminated())
+			assert.NotNil(t, inst.history[2].GetExecutionCompleted())
+		})
+	}
+}
+
 func TestContinueAsNewDropsPreviousExecutionResults(t *testing.T) {
 	s := NewServer()
 	defer s.Close()
