@@ -118,9 +118,10 @@ func (c *TaskHubGrpcClient) ScheduleNewOrchestration(ctx context.Context, orches
 
 	// Propagate the caller's distributed trace context so the service can parent the
 	// orchestration's trace to the code that scheduled it. Without this, every
-	// orchestration starts a brand new, disconnected trace.
+	// orchestration starts a brand new, disconnected trace. Unsampled callers
+	// propagate too, so their sampling decision is kept downstream.
 	if req.ParentTraceContext == nil {
-		req.ParentTraceContext = helpers.TraceContextFromSpan(trace.SpanFromContext(ctx))
+		req.ParentTraceContext = helpers.TraceContextFromSpanContext(trace.SpanContextFromContext(ctx))
 	}
 
 	resp, err := c.client.StartInstance(ctx, req)
@@ -302,7 +303,7 @@ func (c *TaskHubGrpcClient) SignalEntity(ctx context.Context, entityID api.Entit
 		Name:               operationName,
 		RequestId:          uuid.NewString(),
 		RequestTime:        timestamppb.Now(),
-		ParentTraceContext: helpers.TraceContextFromSpan(trace.SpanFromContext(ctx)),
+		ParentTraceContext: helpers.TraceContextFromSpanContext(trace.SpanContextFromContext(ctx)),
 	}
 	for _, configure := range opts {
 		if err := configure(req, c.converter); err != nil {

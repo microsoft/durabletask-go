@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math/rand/v2"
+	"slices"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -64,8 +65,37 @@ type samplingQuery struct {
 	result   sdktrace.SamplingResult
 }
 
+// samplingOverrideKey carries a sampling result that was already decided for
+// a reconstructed span, so the base sampler is not consulted again.
+type samplingOverrideKey struct{}
+
+// samplingOverride applies to the first sampler call only, so a context that
+// outlives the reconstructed span cannot force decisions for other spans.
+type samplingOverride struct {
+	result sdktrace.SamplingResult
+	used   bool
+}
+
+// withSamplingOverride makes the next span started from ctx use result,
+// including its decision (RecordOnly too), tracestate, and attributes.
+func withSamplingOverride(ctx context.Context, result sdktrace.SamplingResult) context.Context {
+	result.Attributes = slices.Clone(result.Attributes)
+	return context.WithValue(ctx, samplingOverrideKey{}, &samplingOverride{result: result})
+}
+
+// samplingResultFor derives a sampling result from a span context's sampled
+// flag and tracestate, for spans whose original result was not kept.
+func samplingResultFor(spanContext trace.SpanContext) sdktrace.SamplingResult {
+	result := sdktrace.SamplingResult{Decision: sdktrace.Drop, Tracestate: spanContext.TraceState()}
+	if spanContext.IsSampled() {
+		result.Decision = sdktrace.RecordAndSample
+	}
+	return result
+}
+
 // Sampler wraps an application sampler so the SDK can learn a reconstructed
-// root span's sampling decision without starting a recording span.
+// root span's sampling decision without starting a recording span, and can
+// reconstruct that span later with the same decision.
 type Sampler struct {
 	Base sdktrace.Sampler
 }
@@ -73,6 +103,12 @@ type Sampler struct {
 // ShouldSample implements sdktrace.Sampler. For sampling queries it records the
 // base decision and drops the query span, so processors never observe it.
 func (s Sampler) ShouldSample(parameters sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	if parameters.ParentContext != nil {
+		if override, ok := parameters.ParentContext.Value(samplingOverrideKey{}).(*samplingOverride); ok && !override.used {
+			override.used = true
+			return override.result
+		}
+	}
 	result := s.base().ShouldSample(parameters)
 	if parameters.ParentContext != nil {
 		if query, ok := parameters.ParentContext.Value(samplingQueryKey{}).(*samplingQuery); ok {

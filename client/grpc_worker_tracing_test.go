@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +182,30 @@ func requireTaskIDAttribute(t *testing.T, span sdktrace.ReadOnlySpan, want int32
 }
 
 type fixedIDGenerator struct{}
+
+// alternatingSampler alternates root decisions between first and Drop, each
+// with a distinct tracestate and attribute, like a stateful or rate-limiting
+// sampler.
+type alternatingSampler struct {
+	first sdktrace.SamplingDecision
+	calls int
+}
+
+func (s *alternatingSampler) ShouldSample(parameters sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	s.calls++
+	state, _ := trace.ParseTraceState("sampler=" + strconv.Itoa(s.calls))
+	decision := sdktrace.Drop
+	if s.calls%2 == 1 {
+		decision = s.first
+	}
+	return sdktrace.SamplingResult{
+		Decision:   decision,
+		Tracestate: state,
+		Attributes: []attribute.KeyValue{attribute.Int("sampler.call", s.calls)},
+	}
+}
+
+func (*alternatingSampler) Description() string { return "alternating" }
 
 func (fixedIDGenerator) NewIDs(context.Context) (trace.TraceID, trace.SpanID) {
 	return trace.TraceID{1}, trace.SpanID{1}
@@ -709,6 +734,26 @@ func TestWorkerTracingSamplingAndDisabledMode(t *testing.T) {
 		require.Len(t, spansNamed(h.spans(), "activity:Work"), 1)
 		require.Len(t, spansNamed(h.spans(), "orchestration:Work"), 1)
 		require.Len(t, h.recorder.Started(), len(h.recorder.Ended()))
+	})
+	t.Run("root decision reused when reconstructing", func(t *testing.T) {
+		for _, first := range []sdktrace.SamplingDecision{sdktrace.RecordAndSample, sdktrace.RecordOnly} {
+			done := task.NewTaskRegistry()
+			require.NoError(t, done.AddOrchestratorN("Done", func(*task.OrchestrationContext) (any, error) {
+				return nil, nil
+			}))
+			root := &alternatingSampler{first: first}
+			h := newTracingHarnessWithProviderOptions(t, done, true,
+				[]sdktrace.TracerProviderOption{tracing.WithSampler(sdktrace.ParentBased(root))})
+			backend := newFakeOrchestrationBackend("root-alternating", helpers.NewExecutionStartedEvent(
+				"Done", "root-alternating", nil, nil, nil, nil))
+			backend.dispatch(t, h)
+			spans := spansNamed(h.spans(), "orchestration:Done")
+			require.Len(t, spans, 1)
+			require.Equal(t, first == sdktrace.RecordAndSample, spans[0].SpanContext().IsSampled())
+			require.Equal(t, "sampler=1", spans[0].SpanContext().TraceState().String())
+			require.Contains(t, spans[0].Attributes(), attribute.Int("sampler.call", 1))
+			require.Equal(t, 1, root.calls)
+		}
 	})
 	t.Run("disabled", func(t *testing.T) {
 		_, parentTrace := newTraceParent(trace.FlagsSampled)

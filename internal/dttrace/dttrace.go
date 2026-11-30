@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -98,37 +100,50 @@ func checkReconstruction(tracer trace.Tracer) error {
 	return nil
 }
 
+// spanRoot is the identity and sampling of a reconstructed root span.
+type spanRoot struct {
+	spanContext trace.SpanContext
+	// sampling is the sampler result reserved for the span. When nil, the
+	// result is derived from spanContext's sampled flag and tracestate.
+	sampling *sdktrace.SamplingResult
+}
+
 // reconstructionContext returns a private context that starts a span with a
 // persisted identity: a child of parent when it is valid, otherwise a root
-// span in traceID.
-func reconstructionContext(parent trace.SpanContext, traceID trace.TraceID, spanID trace.SpanID) context.Context {
-	ctx := withIDOverride(context.Background(), traceID, spanID)
+// span with root's trace ID and its already-decided sampling result.
+func reconstructionContext(parent trace.SpanContext, root spanRoot, spanID trace.SpanID) context.Context {
+	ctx := withIDOverride(context.Background(), root.spanContext.TraceID(), spanID)
 	if parent.IsValid() {
-		ctx = trace.ContextWithRemoteSpanContext(ctx, parent)
+		return trace.ContextWithRemoteSpanContext(ctx, parent)
 	}
-	return ctx
+	if root.sampling != nil {
+		return withSamplingOverride(ctx, *root.sampling)
+	}
+	return withSamplingOverride(ctx, samplingResultFor(root.spanContext))
 }
 
 // emit reconstructs and ends one span with a persisted identity and timestamps.
-// traceID is used only when parent is invalid and the span is a trace root.
+// root is used only when parent is invalid and the span is a trace root.
 func (t *Tracer) emit(
 	name string,
 	kind trace.SpanKind,
 	parent trace.SpanContext,
-	traceID trace.TraceID,
+	root spanRoot,
 	spanID trace.SpanID,
 	start, end time.Time,
 	attrs []attribute.KeyValue,
 	failure *protos.TaskFailureDetails,
+	links ...trace.Link,
 ) {
 	if end.Before(start) {
 		end = start
 	}
-	ctx := reconstructionContext(parent, traceID, spanID)
+	ctx := reconstructionContext(parent, root, spanID)
 	_, span := t.tracer.Start(ctx, name,
 		trace.WithSpanKind(kind),
 		trace.WithTimestamp(start),
 		trace.WithAttributes(attrs...),
+		trace.WithLinks(links...),
 	)
 	if failure != nil {
 		span.SetStatus(codes.Error, failure.GetErrorMessage())
@@ -250,11 +265,11 @@ func OrchestrationFromContext(ctx context.Context) *Orchestration {
 }
 
 type scheduledTask struct {
-	kind    string
-	name    string
-	version string
-	spanID  trace.SpanID
-	start   time.Time
+	kind      string
+	name      string
+	version   string
+	scheduled trace.SpanContext
+	start     time.Time
 }
 
 type createdTimer struct {
@@ -263,13 +278,16 @@ type createdTimer struct {
 }
 
 type pendingSpan struct {
-	name    string
-	kind    trace.SpanKind
-	spanID  trace.SpanID
-	start   time.Time
-	end     time.Time
-	attrs   []attribute.KeyValue
-	failure *protos.TaskFailureDetails
+	name   string
+	kind   trace.SpanKind
+	spanID trace.SpanID
+	// scheduled is the persisted scheduling span context of an operation, or
+	// invalid for spans that always belong to the current execution's trace.
+	scheduled trace.SpanContext
+	start     time.Time
+	end       time.Time
+	attrs     []attribute.KeyValue
+	failure   *protos.TaskFailureDetails
 }
 
 // Orchestration holds one dispatch's replay-aware trace state. The logical
@@ -286,11 +304,17 @@ type Orchestration struct {
 	spanID      trace.SpanID
 	start       time.Time
 	scheduled   map[int32]scheduledTask
+	// failedChildren holds the creation event IDs of sub-orchestrations whose
+	// failure is in this dispatch's history, so their CLIENT span was exported.
+	failedChildren map[int32]struct{}
 	timers      map[int32]createdTimer
 	pending     []pendingSpan
 
 	logicalOnce sync.Once
 	logical     trace.SpanContext
+	// rootSampling is the sampler result reserved for a root orchestration
+	// span in this dispatch, reused when the span is reconstructed.
+	rootSampling *sdktrace.SamplingResult
 }
 
 // StartOrchestration restores the persisted orchestration span identity, or
@@ -320,6 +344,12 @@ func (t *Tracer) StartOrchestration(
 				if parent := helpers.SpanContextFromTraceContext(rewound.GetParentTraceContext()); parent.IsValid() {
 					o.parent = parent
 				}
+			}
+			if failed := event.GetSubOrchestrationInstanceFailed(); failed != nil {
+				if o.failedChildren == nil {
+					o.failedChildren = make(map[int32]struct{})
+				}
+				o.failedChildren[failed.TaskScheduledId] = struct{}{}
 			}
 		}
 	}
@@ -362,27 +392,30 @@ func (o *Orchestration) SpanContext() trace.SpanContext {
 			o.logical = o.parent.WithSpanID(o.spanID).WithRemote(true)
 			return
 		}
-		o.logical = o.tracer.rootSpanContext(
+		var logical trace.SpanContext
+		logical, o.rootSampling = o.tracer.rootSpanContext(
 			rootTraceID(o.instanceID, o.executionID, o.spanID),
 			o.spanID,
 			SpanName(typeOrchestration, o.name, o.version),
 			o.attributes(),
-		).WithRemote(true)
+		)
+		o.logical = logical.WithRemote(true)
 	})
 	return o.logical
 }
 
 // rootSpanContext asks the provider's sampler for a root orchestration span's
-// sampling decision and tracestate. The Durable Task sampler drops the query
-// span, so it never records, reaches span processors, or exports. The decision
-// is re-evaluated on every dispatch, so it is only stable for samplers whose
-// root decision depends on the trace ID.
+// sampling result. The Durable Task sampler drops the query span, so it never
+// records, reaches span processors, or exports. The returned result, when the
+// sampler answered, is reused for the span reconstructed in the same dispatch.
+// The decision is re-evaluated on every dispatch, so it is only stable across
+// dispatches for samplers whose root decision depends on the trace ID.
 func (t *Tracer) rootSpanContext(
 	traceID trace.TraceID,
 	spanID trace.SpanID,
 	name string,
 	attrs []attribute.KeyValue,
-) trace.SpanContext {
+) (trace.SpanContext, *sdktrace.SamplingResult) {
 	query := &samplingQuery{}
 	ctx := context.WithValue(withIDOverride(context.Background(), traceID, spanID), samplingQueryKey{}, query)
 	t.tracer.Start(ctx, name,
@@ -394,12 +427,18 @@ func (t *Tracer) rootSpanContext(
 	if query.answered && query.result.Decision == sdktrace.RecordAndSample {
 		flags = trace.FlagsSampled
 	}
-	return trace.NewSpanContext(trace.SpanContextConfig{
+	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID:    traceID,
 		SpanID:     spanID,
 		TraceFlags: flags,
 		TraceState: query.result.Tracestate,
 	})
+	if !query.answered {
+		return spanContext, nil
+	}
+	result := query.result
+	result.Attributes = slices.Clone(result.Attributes)
+	return spanContext, &result
 }
 
 // rootTraceID derives a stable trace ID for an orchestration execution that
@@ -500,7 +539,7 @@ func (o *Orchestration) schedule(eventID int32, task scheduledTask, traceContext
 	if !spanContext.IsValid() {
 		return
 	}
-	task.spanID = spanContext.SpanID()
+	task.scheduled = spanContext
 	o.scheduled[eventID] = task
 }
 
@@ -516,15 +555,17 @@ func (o *Orchestration) complete(taskID int32, end time.Time, replaying bool, fa
 	attrs := append(taskAttributes(task.kind, task.name, task.version, o.instanceID),
 		AttrTaskID.Int(int(taskID)))
 	start, end := spanTimes(task.start, end)
-	o.pending = append(o.pending, pendingSpan{
-		name:    SpanName(task.kind, task.name, task.version),
-		kind:    trace.SpanKindClient,
-		spanID:  task.spanID,
-		start:   start,
-		end:     end,
-		attrs:   attrs,
-		failure: failure,
-	})
+	span := pendingSpan{
+		name:      SpanName(task.kind, task.name, task.version),
+		kind:      trace.SpanKindClient,
+		spanID:    task.scheduled.SpanID(),
+		scheduled: task.scheduled,
+		start:     start,
+		end:       end,
+		attrs:     attrs,
+		failure:   failure,
+	}
+	o.pending = append(o.pending, span)
 }
 
 func (o *Orchestration) fireTimer(fired *protos.TimerFiredEvent, end time.Time, replaying bool) {
@@ -579,6 +620,8 @@ func (o *Orchestration) PrepareResponse(response *protos.OrchestratorResponse) {
 	logical := o.SpanContext().WithRemote(false)
 	for _, action := range response.Actions {
 		switch {
+		case action.GetRewindOrchestration() != nil:
+			o.renewFailedChildren(action.GetRewindOrchestration())
 		case action.GetScheduleTask() != nil && action.GetScheduleTask().ParentTraceContext == nil:
 			action.GetScheduleTask().ParentTraceContext =
 				helpers.TraceContextFromSpanContext(logical.WithSpanID(RandomSpanID()))
@@ -602,6 +645,31 @@ func startsNewExecution(response *protos.OrchestratorResponse) bool {
 	return false
 }
 
+// renewFailedChildren gives each failed sub-orchestration retained by a rewind
+// a fresh scheduling span ID in its original trace. Its old CLIENT span was
+// already exported with an error, so reusing the persisted identity would
+// export the same span ID twice. Children that never failed keep their
+// identity because their CLIENT span has not been exported yet.
+func (o *Orchestration) renewFailedChildren(rewind *protos.RewindOrchestrationAction) {
+	for i, event := range rewind.GetNewHistory() {
+		created := event.GetSubOrchestrationInstanceCreated()
+		if created == nil {
+			continue
+		}
+		if _, failed := o.failedChildren[event.EventId]; !failed {
+			continue
+		}
+		scheduled := helpers.SpanContextFromTraceContext(created.GetParentTraceContext())
+		if !scheduled.IsValid() {
+			continue
+		}
+		event = proto.CloneOf(event)
+		event.GetSubOrchestrationInstanceCreated().ParentTraceContext =
+			helpers.TraceContextFromSpanContext(scheduled.WithSpanID(RandomSpanID()))
+		rewind.NewHistory[i] = event
+	}
+}
+
 // Emit exports spans for a response the backend accepted. Call it only after
 // the completion succeeds so abandoned work never exports telemetry.
 func (o *Orchestration) Emit(response *protos.OrchestratorResponse) {
@@ -610,8 +678,18 @@ func (o *Orchestration) Emit(response *protos.OrchestratorResponse) {
 	}
 	logical := o.SpanContext()
 	for _, span := range o.pending {
-		o.tracer.emit(span.name, span.kind, logical, trace.TraceID{}, span.spanID,
-			span.start, span.end, span.attrs, span.failure)
+		switch {
+		case span.scheduled.IsValid() && span.scheduled.TraceID() != logical.TraceID():
+			// An operation retained across a rewind that moved the
+			// orchestration to a new trace stays in the trace that scheduled
+			// it, where its activity span is parented, and links to the new
+			// orchestration span.
+			o.tracer.emit(span.name, span.kind, trace.SpanContext{}, spanRoot{spanContext: span.scheduled}, span.spanID,
+				span.start, span.end, span.attrs, span.failure, trace.Link{SpanContext: logical})
+		default:
+			o.tracer.emit(span.name, span.kind, logical, spanRoot{}, span.spanID,
+				span.start, span.end, span.attrs, span.failure)
+		}
 	}
 	o.pending = nil
 
@@ -630,7 +708,7 @@ func (o *Orchestration) Emit(response *protos.OrchestratorResponse) {
 		failure = failureOrDefault(complete.FailureDetails)
 	}
 	o.tracer.emit(SpanName(typeOrchestration, o.name, o.version), trace.SpanKindServer,
-		o.parent, logical.TraceID(), o.spanID, o.start, time.Now(), attrs, failure)
+		o.parent, spanRoot{spanContext: logical, sampling: o.rootSampling}, o.spanID, o.start, time.Now(), attrs, failure)
 }
 
 func statusName(status protos.OrchestrationStatus) string {

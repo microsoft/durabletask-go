@@ -12,24 +12,9 @@ import (
 	"github.com/microsoft/durabletask-go/internal/protos"
 )
 
-// TraceContextFromSpan converts a sampled OpenTelemetry span into the W3C trace
-// context sent to Durable Task Scheduler. Unsampled or invalid spans return nil.
-func TraceContextFromSpan(span trace.Span) *protos.TraceContext {
-	if span == nil || !span.SpanContext().IsSampled() {
-		return nil
-	}
-	spanContext := span.SpanContext()
-	if !spanContext.IsValid() {
-		return nil
-	}
-	return &protos.TraceContext{
-		TraceParent: traceParent(spanContext.TraceID(), spanContext.SpanID(), spanContext.TraceFlags()),
-		TraceState:  traceStateValue(spanContext.TraceState()),
-	}
-}
-
 // TraceContextFromSpanContext converts any valid span context, sampled or not,
-// into its wire form. Invalid span contexts return nil.
+// into its wire form, so an unsampled caller's decision propagates instead of
+// starting an unrelated trace. Invalid span contexts return nil.
 func TraceContextFromSpanContext(spanContext trace.SpanContext) *protos.TraceContext {
 	if !spanContext.IsValid() {
 		return nil

@@ -51,16 +51,25 @@
 //     orchestration's instance, execution, and span identity, so it does not
 //     come from the base generator passed to [WithIDGenerator]; for example, an
 //     AWS X-Ray format generator does not apply to it. Its sampling decision
-//     comes from the sampler passed to [WithSampler] and is re-evaluated on
-//     every dispatch, so it is stable only for samplers that decide
-//     deterministically from the trace ID, such as the OpenTelemetry SDK's
-//     built-in samplers.
+//     comes from the sampler passed to [WithSampler]. It is evaluated once per
+//     dispatch and reused for every span that dispatch exports, but it is
+//     re-evaluated on later dispatches, so it is stable across dispatches only
+//     for samplers that decide deterministically from the trace ID, such as
+//     the OpenTelemetry SDK's built-in samplers.
 //   - Span identity persistence depends on the backend returning the
 //     orchestration trace context on later dispatches. Continue-as-new and
 //     rewind start a new orchestration span identity.
+//   - An activity or sub-orchestration scheduled before a rewind stays in the
+//     trace that scheduled it, where its execution spans are parented, and its
+//     scheduling span links to the rewound orchestration span. A
+//     sub-orchestration whose failure caused the rewind already exported its
+//     scheduling span with an error, so its recovery is exported as a new
+//     CLIENT span in the same trace; the recovered child execution remains
+//     parented under the original scheduling span.
 //
-// Sampling follows the caller's trace flags: unsampled orchestrations stay
-// unsampled, and tracestate is preserved.
+// Sampling follows the caller's trace flags, including when the caller's
+// context is unsampled: unsampled orchestrations stay unsampled, and
+// tracestate is preserved.
 package tracing
 
 import (

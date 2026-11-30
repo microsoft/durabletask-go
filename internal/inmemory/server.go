@@ -68,17 +68,20 @@ type Server struct {
 }
 
 type instance struct {
-	id             string
-	name           string
-	version        *wrapperspb.StringValue
-	status         protos.OrchestrationStatus
-	input          *wrapperspb.StringValue
-	output         *wrapperspb.StringValue
-	customStatus   *wrapperspb.StringValue
-	failure        *protos.TaskFailureDetails
-	tags           map[string]string
-	parent         *protos.ParentInstanceInfo
-	traceContext   *protos.TraceContext
+	id           string
+	name         string
+	version      *wrapperspb.StringValue
+	status       protos.OrchestrationStatus
+	input        *wrapperspb.StringValue
+	output       *wrapperspb.StringValue
+	customStatus *wrapperspb.StringValue
+	failure      *protos.TaskFailureDetails
+	tags         map[string]string
+	parent       *protos.ParentInstanceInfo
+	traceContext *protos.TraceContext
+	// spanContext is the worker-reserved orchestration span identity,
+	// returned on every dispatch like a real backend persists it.
+	spanContext    *protos.OrchestrationTraceContext
 	createdAt      time.Time
 	updatedAt      time.Time
 	completedAt    time.Time

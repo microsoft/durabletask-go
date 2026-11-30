@@ -40,8 +40,8 @@ func Init() *tracetest.InMemoryExporter {
 
 // StartCallerSpan starts the client span that stands in for the application
 // code scheduling an orchestration. The orchestration's whole span tree must
-// hang off it, so the span is asserted to be sampled: an unsampled caller span
-// would silently stop propagating trace context.
+// hang off it and be exported, so the span is asserted to be sampled: an
+// unsampled caller would propagate its unsampled decision to the whole tree.
 func StartCallerSpan(
 	t require.TestingT,
 	tracerName string,
@@ -52,7 +52,7 @@ func StartCallerSpan(
 		h.Helper()
 	}
 	callerCtx, span := otel.Tracer(tracerName).Start(parent, name, trace.WithSpanKind(trace.SpanKindClient))
-	require.True(t, span.SpanContext().IsSampled(), "the caller span must be sampled for trace propagation")
+	require.True(t, span.SpanContext().IsSampled(), "the caller span must be sampled for the tree to be exported")
 	return callerCtx, span
 }
 
