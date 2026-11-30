@@ -6,25 +6,27 @@ import (
 	"encoding/binary"
 	"math/rand/v2"
 	"slices"
+	"sync/atomic"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
 
 // idOverrideKey is only placed on short-lived contexts used to reconstruct a
-// span whose identity was persisted by an earlier dispatch. Those contexts are
-// never returned to application code.
+// span whose identity was persisted by an earlier dispatch. The override is
+// consumed before span processors receive the reconstruction context.
 type idOverrideKey struct{}
 
 type idOverride struct {
 	traceID trace.TraceID
 	spanID  trace.SpanID
+	used    atomic.Bool
 }
 
 // withIDOverride requests spanID for the next span. traceID is used only for
 // root spans; child spans always inherit their parent's trace ID.
 func withIDOverride(ctx context.Context, traceID trace.TraceID, spanID trace.SpanID) context.Context {
-	return context.WithValue(ctx, idOverrideKey{}, idOverride{traceID: traceID, spanID: spanID})
+	return context.WithValue(ctx, idOverrideKey{}, &idOverride{traceID: traceID, spanID: spanID})
 }
 
 // IDGenerator wraps an application ID generator so the SDK can reconstruct
@@ -35,8 +37,8 @@ type IDGenerator struct {
 
 // NewIDs implements sdktrace.IDGenerator.
 func (g IDGenerator) NewIDs(ctx context.Context) (trace.TraceID, trace.SpanID) {
-	if override, ok := ctx.Value(idOverrideKey{}).(idOverride); ok &&
-		override.traceID.IsValid() && override.spanID.IsValid() {
+	if override, ok := ctx.Value(idOverrideKey{}).(*idOverride); ok &&
+		override.traceID.IsValid() && override.spanID.IsValid() && override.used.CompareAndSwap(false, true) {
 		return override.traceID, override.spanID
 	}
 	if g.Base != nil {
@@ -47,7 +49,8 @@ func (g IDGenerator) NewIDs(ctx context.Context) (trace.TraceID, trace.SpanID) {
 
 // NewSpanID implements sdktrace.IDGenerator.
 func (g IDGenerator) NewSpanID(ctx context.Context, traceID trace.TraceID) trace.SpanID {
-	if override, ok := ctx.Value(idOverrideKey{}).(idOverride); ok && override.spanID.IsValid() {
+	if override, ok := ctx.Value(idOverrideKey{}).(*idOverride); ok &&
+		override.spanID.IsValid() && override.used.CompareAndSwap(false, true) {
 		return override.spanID
 	}
 	if g.Base != nil {

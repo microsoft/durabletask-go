@@ -88,6 +88,8 @@ var ErrUnsupportedTracerProvider = dttrace.ErrUnsupportedTracerProvider
 // persisted IDs. Application spans always receive IDs from base. A nil base
 // uses random IDs, like the OpenTelemetry SDK default. The result must be the
 // provider's top-level ID generator; do not wrap it in another generator.
+// Each reconstruction override is consumed once, before span processors run;
+// spans started by processors from that context receive ordinary IDs.
 func NewIDGenerator(base sdktrace.IDGenerator) sdktrace.IDGenerator {
 	return dttrace.IDGenerator{Base: base}
 }
