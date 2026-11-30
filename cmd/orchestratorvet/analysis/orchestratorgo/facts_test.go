@@ -57,6 +57,12 @@ func Sample() int {
 	r := rand.New(rand.NewSource(Seed))
 	return r.Int()
 }
+var aliasedSeed = time.Now().UnixNano()
+var SeedPointer = &aliasedSeed
+func Roll() int {
+	r := rand.New(rand.NewSource(aliasedSeed))
+	return r.Int()
+}
 var Clock = Cutoff
 func Stamp() { Clock() }
 `,
@@ -104,9 +110,13 @@ func local(ctx *task.OrchestrationContext) (any, error) {
 	billing.Hook(func() {}).RunAndNext()
 	_ = billing.Sample()
 	billing.Stamp()
+	_ = billing.Roll()
 	return nil, nil
 }
-func init() { billing.Seed, billing.Clock = 1, billing.Clean }
+func init() {
+	billing.Seed, billing.Clock = 1, billing.Clean
+	*billing.SeedPointer = 123
+}
 func ignore(func()) {}
 func dynamic(r reader) { r.Read() }
 `,

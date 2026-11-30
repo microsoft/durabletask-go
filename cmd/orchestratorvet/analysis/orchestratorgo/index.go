@@ -24,6 +24,7 @@ type packageIndex struct {
 	// expression are treated as unresolved so that dynamic reassignment never
 	// produces a diagnostic. A nil expression records an unknown/tuple write.
 	functionValues map[types.Object][]ast.Expr
+	addressTaken   map[*types.Var]bool
 
 	// fileOf maps every function declaration and literal the analyzer can reach
 	// to the file that contains it, which suggested fixes use to qualify types
@@ -54,8 +55,8 @@ type packageIndex struct {
 	// Reuse the ancestor stack across bodies rather than allocating per function.
 	stack []ast.Node
 
-	// summarizing is set while building facts for importers, which can
-	// reassign exported package variables before calling into this package.
+	// summarizing is set while building facts for importers, which may change
+	// values through exported variables or aliases before calling this package.
 	summarizing bool
 }
 
@@ -64,6 +65,7 @@ func newPackageIndex(pass *analysis.Pass) *packageIndex {
 		pass:               pass,
 		functions:          make(map[*types.Func]*ast.FuncDecl),
 		functionValues:     make(map[types.Object][]ast.Expr),
+		addressTaken:       make(map[*types.Var]bool),
 		fileOf:             make(map[ast.Node]*ast.File),
 		enclosingFunc:      make(map[ast.Node]ast.Node),
 		registrationScopes: make(map[*ast.CallExpr]ast.Node),
@@ -231,9 +233,7 @@ func (index *packageIndex) record(node ast.Node) {
 		if node.Op == token.AND {
 			if id, ok := ast.Unparen(node.X).(*ast.Ident); ok {
 				if variable, ok := pass.TypesInfo.ObjectOf(id).(*types.Var); ok {
-					if mayHoldFunction(variable.Type()) {
-						index.recordValue(variable, nil)
-					}
+					index.addressTaken[variable] = true
 				}
 			}
 			index.recordRegistryEscape(node.X)
@@ -324,21 +324,19 @@ func (index *packageIndex) singleValue(object types.Object) ast.Expr {
 	if object == nil {
 		return nil
 	}
-	if index.summarizing && index.isExportedPackageVar(object) {
-		// Importers can reassign an exported variable before calling a
-		// summarized function, without an assignment in this package.
-		return nil
+	if v, ok := object.(*types.Var); ok {
+		if index.addressTaken[v] && (index.summarizing || mayHoldFunction(v.Type())) {
+			return nil
+		}
+		if index.summarizing && v.Exported() && v.Parent() == index.pass.Pkg.Scope() {
+			return nil
+		}
 	}
 	values := index.functionValues[object]
 	if len(values) != 1 {
 		return nil
 	}
 	return values[0]
-}
-
-func (index *packageIndex) isExportedPackageVar(object types.Object) bool {
-	v, ok := object.(*types.Var)
-	return ok && v.Exported() && v.Parent() == index.pass.Pkg.Scope()
 }
 
 // enclosingFunctionStack preserves captured context bindings when a reached

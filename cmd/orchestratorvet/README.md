@@ -238,12 +238,15 @@ The analyzer reports only what it can prove, and stays silent otherwise.
   not follow bodies across module boundaries, inside the standard library or
   the SDK's `task` package, or when module metadata is unavailable. Known
   hazardous APIs are still checked at their call sites. Summaries do not trust
-  the initial value of an exported package variable, which an importer can
-  reassign.
+  the initial value of an exported package variable or a variable whose address
+  is taken, because the value could be changed through another package or alias.
 - Registry-name completeness and proofs about non-progressing loops do not
   use imported summaries.
 - Calls through interface values, struct fields, and function parameters cannot
   be resolved to a body and are not followed.
+- Range-over-function statements (such as `for range helper.Iter {}`) do not
+  follow the iterator body. An explicit call to a statically resolved iterator
+  is analyzed like any other call.
 - Version-aware name resolution is approximated: a task name is considered
   registered when any version of it is registered.
 - The checks are syntactic and type-based. A hazard reached only through
