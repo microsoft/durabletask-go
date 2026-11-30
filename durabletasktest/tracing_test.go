@@ -3,6 +3,7 @@ package durabletasktest_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,36 @@ func requireLinkedTo(t *testing.T, span, target sdktrace.ReadOnlySpan) {
 		}
 	}
 	require.Fail(t, "span is not linked to the orchestration", span.Name())
+}
+
+func TestTracingOversizedEntityBatchReportsWorkerOutcome(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddEntityN("large", func(*task.EntityContext) (any, error) {
+		return strings.Repeat("x", 5<<20), nil
+	}))
+	id := api.NewEntityID("large", "a")
+	require.NoError(t, registry.AddOrchestratorN("CallLarge", func(ctx *task.OrchestrationContext) (any, error) {
+		err := ctx.CallEntity(id, "get").Await(nil)
+		var failed *task.EntityOperationFailedError
+		if !errors.As(err, &failed) {
+			return nil, errors.New("expected an entity operation failure")
+		}
+		return string(failed.FailureDetails.ErrorType), nil
+	}))
+	host, recorder := newTracedHost(t, registry)
+	metadata := run(t, host, "CallLarge")
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var failureType string
+	require.NoError(t, metadata.ReadOutput(&failureType))
+	require.Equal(t, "EntityResultTooLarge", failureType)
+
+	var spans []sdktrace.ReadOnlySpan
+	require.Eventually(t, func() bool {
+		spans = tracedSpans(recorder, "entity:large:get", trace.SpanKindServer)
+		return len(spans) > 0
+	}, 10*time.Second, 5*time.Millisecond)
+	require.Len(t, spans, 1)
+	require.Equal(t, codes.Unset, spans[0].Status().Code)
 }
 
 // orchestrationSpanWithStatus waits for an orchestration span: the worker

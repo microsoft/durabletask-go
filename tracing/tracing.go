@@ -82,10 +82,12 @@
 //     the batch result. Rejected, abandoned, or lost batches export nothing,
 //     so application spans may reference a parent that is never exported.
 //     Successful operations leave the status unset; failed operations and
-//     failed batches record an error status and the
-//     "durabletask.entity.error_message" attribute. Durable Task Scheduler does
-//     not currently forward the parent trace context of entity-started signals
-//     and orchestrations.
+//     worker-observed batch failures record an error status and the
+//     "durabletask.entity.error_message" attribute. If a backend replaces an
+//     accepted batch result, for example when it is too large, the completion
+//     response does not return the replacement, so span status reflects the
+//     worker's result. Durable Task Scheduler does not currently forward the
+//     parent trace context of entity-started signals and orchestrations.
 //   - V2 entity messages carry no trace context, so entity execution spans are
 //     independent trace roots, sampled by the provider's root policy, rather
 //     than children of the calling orchestration or client span. Their IDs
