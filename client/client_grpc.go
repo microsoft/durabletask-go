@@ -85,7 +85,8 @@ func WithDataConverter(converter api.DataConverter) TaskHubGrpcClientOption {
 // required only for worker tracing, and a provider configured with them can be
 // shared with the worker. The application owns the provider's configuration and
 // shutdown. Without this option, or with a nil provider, the client emits no
-// spans and only propagates the caller's sampled trace context.
+// spans and only propagates the caller's valid trace context, sampled or
+// unsampled, including its tracestate.
 func WithTracerProvider(provider trace.TracerProvider) TaskHubGrpcClientOption {
 	return func(c *TaskHubGrpcClient) {
 		c.tracer = dttrace.NewClientTracer(provider)
