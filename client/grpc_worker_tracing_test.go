@@ -799,6 +799,41 @@ func TestWorkerTracingEntityPreservesReservedSampling(t *testing.T) {
 	}
 }
 
+func TestWorkerTracingEntityProcessorSpansUseFreshIDs(t *testing.T) {
+	var processorContext context.Context
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddEntityN("counter", func(*task.EntityContext) (any, error) {
+		return nil, nil
+	}))
+	hook := testSpanStartHook(func(ctx context.Context, span sdktrace.ReadWriteSpan) {
+		if span.Name() == "entity:counter:add" {
+			processorContext = ctx
+		}
+	})
+	h := newTracingHarnessWithProviderOptions(t, registry, true,
+		[]sdktrace.TracerProviderOption{sdktrace.WithSpanProcessor(hook)})
+	h.worker.processEntityV2(context.Background(), h.client, "token", newFakeEntitySignalRequest("add", nil))
+
+	require.NotNil(t, processorContext)
+	entitySpans := spansNamed(h.spans(), "entity:counter:add")
+	require.Len(t, entitySpans, 1)
+	entity := entitySpans[0].SpanContext()
+
+	t.Run("root", func(t *testing.T) {
+		_, span := h.provider.Tracer("app").Start(processorContext, "processor-root")
+		defer span.End()
+		require.NotEqual(t, entity.TraceID(), span.SpanContext().TraceID())
+		require.NotEqual(t, entity.SpanID(), span.SpanContext().SpanID())
+	})
+	t.Run("child", func(t *testing.T) {
+		ctx := trace.ContextWithSpanContext(processorContext, entity)
+		_, span := h.provider.Tracer("app").Start(ctx, "processor-child")
+		defer span.End()
+		require.Equal(t, entity.TraceID(), span.SpanContext().TraceID())
+		require.NotEqual(t, entity.SpanID(), span.SpanContext().SpanID())
+	})
+}
+
 func TestWorkerTracingEntityBatchSamplingResultsRemainIndependent(t *testing.T) {
 	base := sdktrace.ParentBased(sdktrace.AlwaysSample())
 	calls := make(map[string]int)
