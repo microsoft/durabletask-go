@@ -4,8 +4,11 @@
 package loops
 
 import (
+	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -170,6 +173,15 @@ func pollingLoopsThatProgress(ctx *task.OrchestrationContext) (any, error) {
 		_ = slices.Collect(waitValues)
 	}
 	for !task.IsCompleted(work) {
+		_ = fmt.Sprint(yieldingPrinter{work: work})
+	}
+	for !task.IsCompleted(work) {
+		_, _ = json.Marshal(yieldingMarshaler{work: work})
+	}
+	for !task.IsCompleted(work) {
+		sort.Sort(yieldingSorter{work: work})
+	}
+	for !task.IsCompleted(work) {
 		break
 	}
 	for !task.IsCompleted(work) {
@@ -192,6 +204,41 @@ func pollingLoopsThatProgress(ctx *task.OrchestrationContext) (any, error) {
 	}
 	return nil, nil
 }
+
+type yieldingPrinter struct {
+	work task.Task
+}
+
+func (p yieldingPrinter) String() string {
+	_ = p.work.Await(nil)
+	return ""
+}
+
+type yieldingMarshaler struct {
+	work task.Task
+}
+
+func (m yieldingMarshaler) MarshalJSON() ([]byte, error) {
+	if err := m.work.Await(nil); err != nil {
+		return nil, err
+	}
+	return []byte("null"), nil
+}
+
+type yieldingSorter struct {
+	work task.Task
+}
+
+func (s yieldingSorter) Len() int {
+	return 1
+}
+
+func (s yieldingSorter) Less(_, _ int) bool {
+	_ = s.work.Await(nil)
+	return false
+}
+
+func (yieldingSorter) Swap(_, _ int) {}
 
 func pollWithGenericIterator[F ~func(func() bool)](work task.Task, wait F) {
 	for !task.IsCompleted(work) {

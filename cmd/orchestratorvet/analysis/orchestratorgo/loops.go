@@ -241,7 +241,7 @@ func (p *loopProbe) scanCall(call *ast.CallExpr) {
 func callMayInvokeUserCode(pass *analysis.Pass, call *ast.CallExpr) bool {
 	for _, argument := range call.Args {
 		argumentType := pass.TypesInfo.TypeOf(argument)
-		if isFunction(argumentType) || isTypeParameter(argumentType) {
+		if isFunction(argumentType) || isTypeParameter(argumentType) || hasMethods(argumentType) {
 			return true
 		}
 	}
@@ -276,6 +276,13 @@ func isTypeParameter(value types.Type) bool {
 	}
 	_, ok := types.Unalias(value).(*types.TypeParam)
 	return ok
+}
+
+func hasMethods(value types.Type) bool {
+	if value == nil {
+		return false
+	}
+	return types.NewMethodSet(types.Unalias(value)).Len() > 0
 }
 
 func isConstantTrue(pass *analysis.Pass, expression ast.Expr) bool {
