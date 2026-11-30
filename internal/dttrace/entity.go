@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -60,6 +61,7 @@ type entityOperation struct {
 	kind        trace.SpanKind
 	attrs       []attribute.KeyValue
 	spanContext trace.SpanContext
+	sampling    *sdktrace.SamplingResult
 }
 
 // NewEntityBatch reserves a root span context for each operation in request.
@@ -77,13 +79,14 @@ func (t *Tracer) NewEntityBatch(id api.EntityID, request *protos.EntityBatchRequ
 		name := entitySpanName(id, operation.Operation)
 		attrs := append(entityAttributes(signal, operation.Operation),
 			AttrInstanceID.String(id.String()), AttrName.String(id.Name))
-		spanContext, _ := t.rootSpanContext(trace.TraceID{}, trace.SpanID{}, name, kind, attrs)
+		spanContext, sampling := t.rootSpanContext(trace.TraceID{}, trace.SpanID{}, name, kind, attrs)
 		batch.operations[i] = entityOperation{
 			requestID:   operation.RequestId,
 			name:        name,
 			kind:        kind,
 			attrs:       attrs,
 			spanContext: spanContext,
+			sampling:    sampling,
 		}
 	}
 	return batch
@@ -113,14 +116,14 @@ func EntityOperationSpanContext(ctx context.Context, index int, requestID string
 
 // Emit exports the reserved operation spans. Call it only after the backend
 // accepts result, so rejected or abandoned batches export nothing. start and
-// end bound operations whose result has no timestamps. Unsampled operations
-// export nothing.
+// end bound operations whose result has no timestamps. Dropped operations
+// record nothing.
 func (b *EntityBatch) Emit(result *protos.EntityBatchResult, start, end time.Time) {
 	if b == nil {
 		return
 	}
 	for i, operation := range b.operations {
-		if !operation.spanContext.IsSampled() {
+		if !operation.spanContext.IsValid() || (operation.sampling != nil && operation.sampling.Decision == sdktrace.Drop) {
 			continue
 		}
 		opStart, opEnd, failure := operationOutcome(result, i, start, end)
@@ -129,7 +132,8 @@ func (b *EntityBatch) Emit(result *protos.EntityBatchResult, start, end time.Tim
 			attrs = append(attrs[:len(attrs):len(attrs)], AttrEntityError.String(failure.GetErrorMessage()))
 		}
 		b.tracer.emit(operation.name, operation.kind, trace.SpanContext{},
-			spanRoot{spanContext: operation.spanContext}, operation.spanContext.SpanID(), opStart, opEnd, attrs, failure)
+			spanRoot{spanContext: operation.spanContext, sampling: operation.sampling}, operation.spanContext.SpanID(),
+			opStart, opEnd, attrs, failure)
 	}
 }
 

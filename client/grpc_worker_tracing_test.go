@@ -78,6 +78,32 @@ func (h *tracingHarness) spans() []sdktrace.ReadOnlySpan {
 	return h.recorder.Ended()
 }
 
+type testSamplerFunc func(sdktrace.SamplingParameters) sdktrace.SamplingResult
+
+func (s testSamplerFunc) ShouldSample(parameters sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	return s(parameters)
+}
+
+func (testSamplerFunc) Description() string {
+	return "test sampler"
+}
+
+type testSpanStartHook func(context.Context, sdktrace.ReadWriteSpan)
+
+func (h testSpanStartHook) OnStart(ctx context.Context, span sdktrace.ReadWriteSpan) {
+	h(ctx, span)
+}
+
+func (testSpanStartHook) OnEnd(sdktrace.ReadOnlySpan) {}
+
+func (testSpanStartHook) Shutdown(context.Context) error {
+	return nil
+}
+
+func (testSpanStartHook) ForceFlush(context.Context) error {
+	return nil
+}
+
 // fakeOrchestrationBackend persists history and orchestration trace context
 // between dispatches the way a Durable Task backend does.
 type fakeOrchestrationBackend struct {
@@ -669,6 +695,155 @@ func TestWorkerTracingEntityHandlerSpanContext(t *testing.T) {
 				require.Equal(t, handlerContext.SpanID(), app[0].Parent().SpanID())
 			}
 		})
+	}
+}
+
+func TestWorkerTracingEntityPreservesReservedSampling(t *testing.T) {
+	tests := []struct {
+		name          string
+		reserved      sdktrace.SamplingDecision
+		subsequent    sdktrace.SamplingDecision
+		wantSampled   bool
+		wantRecording bool
+	}{
+		{"sample then drop", sdktrace.RecordAndSample, sdktrace.Drop, true, true},
+		{"sample then change tracestate", sdktrace.RecordAndSample, sdktrace.RecordAndSample, true, true},
+		{"record only then sample", sdktrace.RecordOnly, sdktrace.RecordAndSample, false, true},
+		{"drop then sample", sdktrace.Drop, sdktrace.RecordAndSample, false, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reservedState, err := trace.ParseTraceState("vendor=reserved")
+			require.NoError(t, err)
+			subsequentState, err := trace.ParseTraceState("vendor=subsequent")
+			require.NoError(t, err)
+			base := sdktrace.ParentBased(sdktrace.AlwaysSample())
+			var entitySamples, appSamples, processorSamples int
+			reservedAttributes := []attribute.KeyValue{attribute.String("test.sampling", "reserved")}
+			sampler := testSamplerFunc(func(parameters sdktrace.SamplingParameters) sdktrace.SamplingResult {
+				if parameters.Name == "entity:counter:add" {
+					entitySamples++
+					if entitySamples == 1 {
+						return sdktrace.SamplingResult{
+							Decision:   test.reserved,
+							Tracestate: reservedState,
+							Attributes: reservedAttributes,
+						}
+					}
+					return sdktrace.SamplingResult{
+						Decision:   test.subsequent,
+						Tracestate: subsequentState,
+						Attributes: []attribute.KeyValue{attribute.String("test.sampling", "subsequent")},
+					}
+				}
+				if parameters.Name == "entity-app" {
+					appSamples++
+					reservedAttributes[0] = attribute.String("test.sampling", "reused")
+				}
+				if parameters.Name == "processor-span" {
+					processorSamples++
+					return sdktrace.SamplingResult{Decision: sdktrace.Drop}
+				}
+				return base.ShouldSample(parameters)
+			})
+
+			var h *tracingHarness
+			var handlerContext trace.SpanContext
+			var processorContext context.Context
+			registry := task.NewTaskRegistry()
+			require.NoError(t, registry.AddEntityN("counter", func(ctx *task.EntityContext) (any, error) {
+				handlerContext = trace.SpanContextFromContext(ctx.Context())
+				_, span := h.provider.Tracer("app").Start(ctx.Context(), "entity-app")
+				span.End()
+				return nil, nil
+			}))
+			hook := testSpanStartHook(func(ctx context.Context, span sdktrace.ReadWriteSpan) {
+				if span.Name() == "entity:counter:add" {
+					processorContext = ctx
+				}
+			})
+			h = newTracingHarnessWithProviderOptions(t, registry, true,
+				[]sdktrace.TracerProviderOption{tracing.WithSampler(sampler), sdktrace.WithSpanProcessor(hook)})
+			h.worker.processEntityV2(context.Background(), h.client, "token", newFakeEntitySignalRequest("add", nil))
+
+			require.Len(t, h.client.entityCompletions, 1)
+			require.True(t, handlerContext.IsValid())
+			require.Equal(t, test.wantSampled, handlerContext.IsSampled())
+			require.Equal(t, reservedState, handlerContext.TraceState())
+			entitySpans := spansNamed(h.spans(), "entity:counter:add")
+			appSpans := spansNamed(h.spans(), "entity-app")
+			if test.wantRecording {
+				require.Len(t, entitySpans, 1)
+				entity := entitySpans[0]
+				require.Equal(t, handlerContext, entity.SpanContext())
+				require.False(t, entity.Parent().IsValid())
+				require.Equal(t, "reserved", spanAttribute(entity, "test.sampling"))
+				require.NotNil(t, processorContext)
+				_, processorSpan := h.provider.Tracer("app").Start(processorContext, "processor-span")
+				require.False(t, processorSpan.IsRecording())
+				processorSpan.End()
+				require.Equal(t, 1, processorSamples)
+			} else {
+				require.Empty(t, entitySpans)
+			}
+			if test.wantSampled {
+				require.Len(t, appSpans, 1)
+				require.Equal(t, handlerContext, appSpans[0].Parent())
+				require.Equal(t, reservedState, appSpans[0].SpanContext().TraceState())
+			} else {
+				require.Empty(t, appSpans)
+			}
+			require.Equal(t, 1, entitySamples)
+			require.Equal(t, 1, appSamples)
+		})
+	}
+}
+
+func TestWorkerTracingEntityBatchSamplingResultsRemainIndependent(t *testing.T) {
+	base := sdktrace.ParentBased(sdktrace.AlwaysSample())
+	calls := make(map[string]int)
+	sampler := testSamplerFunc(func(parameters sdktrace.SamplingParameters) sdktrace.SamplingResult {
+		if !strings.HasPrefix(parameters.Name, "entity:counter:") {
+			return base.ShouldSample(parameters)
+		}
+		calls[parameters.Name]++
+		if calls[parameters.Name] > 1 {
+			return sdktrace.SamplingResult{Decision: sdktrace.Drop}
+		}
+		operation := strings.TrimPrefix(parameters.Name, "entity:counter:")
+		state, err := trace.ParseTraceState("vendor=" + operation)
+		require.NoError(t, err)
+		return sdktrace.SamplingResult{
+			Decision:   sdktrace.RecordAndSample,
+			Tracestate: state,
+			Attributes: []attribute.KeyValue{attribute.String("test.sampling", operation)},
+		}
+	})
+	contexts := make(map[string]trace.SpanContext)
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddEntityN("counter", func(ctx *task.EntityContext) (any, error) {
+		contexts[ctx.Operation] = trace.SpanContextFromContext(ctx.Context())
+		return nil, nil
+	}))
+	h := newTracingHarnessWithProviderOptions(t, registry, true,
+		[]sdktrace.TracerProviderOption{tracing.WithSampler(sampler)})
+	request := newFakeEntitySignalRequest("add", nil)
+	request.OperationRequests = append(request.OperationRequests, &protos.HistoryEvent{
+		EventType: &protos.HistoryEvent_EntityOperationCalled{EntityOperationCalled: &protos.EntityOperationCalledEvent{
+			RequestId: uuid.NewString(), Operation: "get", ParentInstanceId: wrapperspb.String("caller"),
+		}},
+	})
+	h.worker.processEntityV2(context.Background(), h.client, "token", request)
+
+	require.Len(t, h.client.entityCompletions, 1)
+	for _, operation := range []string{"add", "get"} {
+		name := "entity:counter:" + operation
+		spans := spansNamed(h.spans(), name)
+		require.Len(t, spans, 1)
+		require.Equal(t, contexts[operation], spans[0].SpanContext())
+		require.Equal(t, "vendor="+operation, spans[0].SpanContext().TraceState().String())
+		require.Equal(t, operation, spanAttribute(spans[0], "test.sampling"))
+		require.Equal(t, 1, calls[name])
 	}
 }
 

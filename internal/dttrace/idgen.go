@@ -103,8 +103,8 @@ type Sampler struct {
 	Base sdktrace.Sampler
 }
 
-// ShouldSample implements sdktrace.Sampler. For sampling queries it records the
-// base decision and drops the query span, so processors never observe it.
+// ShouldSample implements sdktrace.Sampler. Sampling queries record the base
+// decision without recording a span; reconstruction can reuse that decision.
 func (s Sampler) ShouldSample(parameters sdktrace.SamplingParameters) sdktrace.SamplingResult {
 	if parameters.ParentContext != nil {
 		if override, ok := parameters.ParentContext.Value(samplingOverrideKey{}).(*samplingOverride); ok && !override.used {
