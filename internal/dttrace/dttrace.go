@@ -625,7 +625,8 @@ func (o *Orchestration) fireTimer(fired *protos.TimerFiredEvent, end time.Time, 
 //   - A send issued while replaying that is still in the response exports
 //     unless an EventSent with its ID appears anywhere in the request, which
 //     proves an earlier accepted response already exported it, for example
-//     when the turn budget defers its acknowledgement.
+//     when a backend delivers the acknowledgement as a new event and the turn
+//     budget defers it. DTS delivers EventSent as a past event instead.
 //   - A replayed send whose EventSent is consumed exports nothing.
 func (o *Orchestration) eventSpan(name, target string, at time.Time) pendingSpan {
 	attrs := taskAttributes(typeEvent, name, "", o.instanceID)

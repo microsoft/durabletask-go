@@ -310,6 +310,8 @@ func TestWorkerTracingEventSendAckDeferredByTurnBudget(t *testing.T) {
 	require.Len(t, spansNamed(h.spans(), "orchestration_event:approval"), 1)
 
 	// Deliver the accepted send's acknowledgement behind an unrelated event.
+	// DTS commits EventSent into history with the accepted response, so it
+	// never reaches the worker as a new event; this models a backend that does.
 	ack := backend.history[len(backend.history)-1]
 	require.NotNil(t, ack.GetEventSent())
 	backend.history = backend.history[:len(backend.history)-1]
@@ -321,8 +323,9 @@ func TestWorkerTracingEventSendAckDeferredByTurnBudget(t *testing.T) {
 	require.Len(t, spansNamed(h.spans(), "orchestration_event:approval"), 1,
 		"a replayed send must not export again while its acknowledgement is deferred")
 
-	// The real backend deduplicates the replayed send; retain only the original
-	// acknowledgement, still pending delivery, rather than the fake's new one.
+	// Drop the fake's EventSent for the reissued action and keep only the
+	// original acknowledgement, still pending delivery. Whether a backend
+	// performs the reissued send is outside tracing; only one span is exported.
 	backend.history = backend.history[:len(backend.history)-1]
 	backend.dispatch(t, h)
 	backend.dispatch(t, h, helpers.NewEventRaisedEvent("finish", nil))
