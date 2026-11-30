@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -63,6 +64,7 @@ func rewindWorkItemSize(inst *instance, rewind *protos.HistoryEvent) int {
 			ExecutionId:              wrapperspb.String(inst.executionID),
 			NewEvents:                []*protos.HistoryEvent{helpers.NewOrchestratorStartedEvent(), rewind},
 			RequiresHistoryStreaming: true,
+			EntityParameters:         &protos.OrchestratorEntityParameters{EntityMessageReorderWindow: durationpb.New(0)},
 		}},
 		CompletionToken: newID(),
 	})
@@ -288,6 +290,7 @@ func (s *Server) applyRewindLocked(inst *instance, action *protos.RewindOrchestr
 	}
 	inst.rewind = nil
 	s.reconcileRewindTasksLocked(inst, oldExecutionID, childResults)
+	s.rebindEntityExecutionLocked(inst.id, oldExecutionID, inst.executionID)
 
 	for _, event := range unfinishedSubOrchestrations(inst.history) {
 		created := event.GetSubOrchestrationInstanceCreated()
