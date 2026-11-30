@@ -25,7 +25,7 @@
 // work; outstanding timers and activities are recovered. Activities can run
 // again if their results are unavailable. Purged children without retained
 // results are recreated without their previous history; conflicting child IDs
-// prevent rewind.
+// prevent rewind. Histories without a committed execution start cannot be rewound.
 // Durable entities are supported, including entity critical sections:
 // signals and calls to a locked entity from outside its critical section wait
 // until the lock is released.

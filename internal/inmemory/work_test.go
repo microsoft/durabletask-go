@@ -129,6 +129,52 @@ func TestClosedStreamLeasesAreRedeliveredAndOldTokensRejected(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestTerminationAfterFirstTurnLeaseRecoveryPreservesExecutionStarted(t *testing.T) {
+	for _, recovery := range []string{"stream closed", "abandoned"} {
+		t.Run(recovery, func(t *testing.T) {
+			s := NewServer()
+			defer s.Close()
+			ctx := t.Context()
+
+			_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "id", Name: "orchestrator"})
+			require.NoError(t, err)
+			stream, closeStream := openTestStream(t, s)
+			item := stream.receive(t)
+			var started *protos.HistoryEvent
+			for _, event := range item.GetOrchestratorRequest().GetNewEvents() {
+				if event.GetExecutionStarted() != nil {
+					started = event
+					break
+				}
+			}
+			require.NotNil(t, started)
+			closeStream()
+			if recovery == "abandoned" {
+				s.mu.Lock()
+				item = s.nextWorkItemLocked(nil, 1, workItemLimits{})
+				s.mu.Unlock()
+				require.NotNil(t, item.GetOrchestratorRequest())
+				_, err = s.AbandonTaskOrchestratorWorkItem(ctx, &protos.AbandonOrchestrationTaskRequest{
+					CompletionToken: item.GetCompletionToken(),
+				})
+				require.NoError(t, err)
+			}
+
+			_, err = s.TerminateInstance(ctx, &protos.TerminateRequest{InstanceId: "id"})
+			require.NoError(t, err)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			inst := s.instances["id"]
+			assert.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED, inst.status)
+			require.Len(t, inst.history, 3)
+			assert.Same(t, started, inst.history[0])
+			assert.Equal(t, inst.executionID, inst.history[0].GetExecutionStarted().GetOrchestrationInstance().GetExecutionId().GetValue())
+			assert.NotNil(t, inst.history[1].GetExecutionTerminated())
+			assert.NotNil(t, inst.history[2].GetExecutionCompleted())
+		})
+	}
+}
+
 func TestContinueAsNewDropsPreviousExecutionResults(t *testing.T) {
 	s := NewServer()
 	defer s.Close()
@@ -434,6 +480,115 @@ func TestRewindRejectsOversizedWorkItem(t *testing.T) {
 	require.NoError(t, err)
 	item := s.nextWorkItemLocked(nil, 1, workItemLimits{})
 	require.Equal(t, "short", item.GetOrchestratorRequest().GetNewEvents()[1].GetExecutionRewound().GetReason().GetValue())
+}
+
+func TestRewindRejectsUncommittedExecutionStart(t *testing.T) {
+	for _, mode := range []string{"root", "child"} {
+		t.Run(mode, func(t *testing.T) {
+			s := NewServer()
+			defer s.Close()
+			inst := s.newInstanceLocked("id", "orchestrator", nil,
+				wrapperspb.String(strings.Repeat("x", maxOrchestrationWorkItemSize)), nil, nil, nil, nil)
+			require.Nil(t, s.nextWorkItemLocked(nil, 1, workItemLimits{}))
+			require.Equal(t, "OrchestrationWorkItemTooLarge", inst.failure.GetErrorType())
+			for _, event := range inst.history {
+				require.Nil(t, event.GetExecutionStarted())
+			}
+			target := inst
+			if mode == "child" {
+				parent := s.newInstanceLocked("parent", "parent", nil, nil, nil, nil, nil, nil)
+				info := helpers.NewParentInfo(0, parent.name, parent.id)
+				info.OrchestrationInstance.ExecutionId = wrapperspb.String(parent.executionID)
+				s.retargetChildLocked(inst, info)
+				parent.history = []*protos.HistoryEvent{
+					parent.pending[0],
+					helpers.NewSubOrchestrationCreatedEvent(0, inst.name, nil, nil, inst.id, nil),
+					subOrchestrationResultEvent(inst),
+				}
+				s.completeLocked(parent, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, nil,
+					failureDetails("failure", "child failed"))
+				target = parent
+			}
+			_, err := s.RewindInstance(t.Context(), &protos.RewindInstanceRequest{InstanceId: target.id})
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			require.Contains(t, status.Convert(err).Message(), "without a committed execution start")
+			require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, target.status)
+			require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, inst.status)
+			require.Nil(t, target.rewind)
+			require.Nil(t, inst.rewind)
+			require.Nil(t, s.nextWorkItemLocked(nil, 1, workItemLimits{}))
+			require.Empty(t, s.orchLeases)
+		})
+	}
+}
+
+func TestRewindPropagatesPendingRecursiveTermination(t *testing.T) {
+	for _, mode := range []string{"failed-child", "purged-child"} {
+		for _, timing := range []string{"before-lease", "during-lease"} {
+			t.Run(mode+"/"+timing, func(t *testing.T) {
+				s := NewServer()
+				defer s.Close()
+				parent := s.newInstanceLocked("parent", "parent", nil, nil, nil, nil, nil, nil)
+				parentStart := parent.pending[0]
+				created := helpers.NewSubOrchestrationCreatedEvent(0, "child", nil, nil, "child", nil)
+				info := helpers.NewParentInfo(0, parent.name, parent.id)
+				info.OrchestrationInstance.ExecutionId = wrapperspb.String(parent.executionID)
+				child := s.newInstanceLocked("child", "child", nil, nil, nil, info, nil, nil)
+				childStart := child.pending[0]
+				child.history = []*protos.HistoryEvent{childStart}
+				s.completeLocked(child, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, nil,
+					failureDetails("failure", "boom"))
+				parent.children = []string{child.id}
+				parent.history = []*protos.HistoryEvent{parentStart, created, subOrchestrationResultEvent(child)}
+				s.completeLocked(parent, protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED, nil,
+					failureDetails("failure", "child failed"))
+				if mode == "purged-child" {
+					s.purgeLocked(child, false)
+				}
+
+				_, err := s.RewindInstance(t.Context(), &protos.RewindInstanceRequest{InstanceId: parent.id})
+				require.NoError(t, err)
+				reason := wrapperspb.String("stop recovery")
+				terminate := func() {
+					t.Helper()
+					_, err := s.TerminateInstance(t.Context(), &protos.TerminateRequest{
+						InstanceId: parent.id, Recursive: true, Output: reason,
+					})
+					require.NoError(t, err)
+				}
+				if timing == "before-lease" {
+					terminate()
+				}
+				item := s.leaseOrchestrationLocked(parent, 1)
+				if timing == "during-lease" {
+					terminate()
+				}
+				finishTestRewind(t, s, item, parentStart, "new-parent", created)
+				child = s.instances["child"]
+				require.NotNil(t, child)
+				if mode == "failed-child" {
+					require.NotNil(t, child.recursiveTermination())
+					childItem := s.leaseOrchestrationLocked(child, 1)
+					finishTestRewind(t, s, childItem, childStart, "new-child")
+					require.NotNil(t, child.recursiveTermination(), "termination survives the child's rewrite")
+					childItem = s.leaseOrchestrationLocked(child, 1)
+					_, err = s.CompleteOrchestratorTask(t.Context(), &protos.OrchestratorResponse{
+						CompletionToken: childItem.GetCompletionToken(),
+						Actions: []*protos.OrchestratorAction{{OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+							CompleteOrchestration: &protos.CompleteOrchestrationAction{
+								OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED,
+								Result:              reason,
+							},
+						}}},
+					})
+					require.NoError(t, err)
+				}
+				require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED, child.status)
+				require.Equal(t, reason, child.output)
+				require.Nil(t, child.rewind)
+			})
+		}
+	}
 }
 
 func TestRewindReconcilesRetainedActivities(t *testing.T) {

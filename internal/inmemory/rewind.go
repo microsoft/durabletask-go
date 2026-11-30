@@ -174,6 +174,12 @@ func (s *Server) pendingRewindChildResults(
 }
 
 func (s *Server) validateRewindChildrenLocked(inst *instance, history []*protos.HistoryEvent, seen map[*instance]bool) error {
+	if !slices.ContainsFunc(history, func(event *protos.HistoryEvent) bool {
+		return event.GetExecutionStarted() != nil
+	}) {
+		return status.Errorf(codes.FailedPrecondition,
+			"cannot rewind orchestration %q without a committed execution start", inst.id)
+	}
 	if seen[inst] {
 		return status.Errorf(codes.FailedPrecondition, "cannot rewind cyclic sub-orchestration %q", inst.id)
 	}
@@ -325,6 +331,9 @@ func (s *Server) applyRewindLocked(inst *instance, action *protos.RewindOrchestr
 		}
 		if !slices.Contains(inst.children, child.id) {
 			inst.children = append(inst.children, child.id)
+		}
+		if terminated := inst.recursiveTermination(); terminated != nil {
+			s.terminateLocked(child, terminated.GetInput(), true)
 		}
 	}
 	inst.pending = append([]*protos.HistoryEvent{helpers.NewOrchestratorStartedEvent()}, inst.pending...)
