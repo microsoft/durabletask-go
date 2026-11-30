@@ -111,18 +111,18 @@ func NewTaskHubGrpcClient(cc grpc.ClientConnInterface, logger api.Logger, opts .
 // ScheduleNewOrchestration schedules a new orchestration instance with a specified set of options for execution.
 func (c *TaskHubGrpcClient) ScheduleNewOrchestration(ctx context.Context, orchestrator string, opts ...api.NewOrchestrationOptions) (_ api.InstanceID, err error) {
 	req := &protos.CreateInstanceRequest{Name: orchestrator}
+	var configErr error
 	for _, configure := range opts {
-		if err := configure(req, c.converter); err != nil {
-			return api.EmptyInstanceID, fmt.Errorf(
-				"failed to configure orchestration request: %w",
-				api.WrapInvalidArgument(err),
-			)
+		if configErr = configure(req, c.converter); configErr != nil {
+			break
 		}
 	}
 	if req.Version == nil && c.defaultVersion != "" {
 		req.Version = wrapperspb.String(c.defaultVersion)
 	}
-	if req.InstanceId == "" {
+	// A failed option, such as an invalid instance ID, leaves the ID unset
+	// rather than tagging the span with a generated ID that was never used.
+	if req.InstanceId == "" && configErr == nil {
 		u, err := uuid.NewV7()
 		if err == nil {
 			req.InstanceId = u.String()
@@ -135,6 +135,12 @@ func (c *TaskHubGrpcClient) ScheduleNewOrchestration(ctx context.Context, orches
 		ctx, span = c.tracer.StartCreateOrchestration(ctx, req.Name, req.Version.GetValue(),
 			req.InstanceId, req.ExecutionId.GetValue())
 		defer func() { dttrace.EndClientSpan(span, err) }()
+	}
+	if configErr != nil {
+		return api.EmptyInstanceID, fmt.Errorf(
+			"failed to configure orchestration request: %w",
+			api.WrapInvalidArgument(configErr),
+		)
 	}
 	req.Input, err = largepayload.Externalize(ctx, c.largePayloads, req.Input)
 	if err != nil {
@@ -246,16 +252,16 @@ func (c *TaskHubGrpcClient) TerminateOrchestration(ctx context.Context, id api.I
 
 // RaiseEvent sends an asynchronous event notification to a waiting orchestration.
 func (c *TaskHubGrpcClient) RaiseEvent(ctx context.Context, id api.InstanceID, eventName string, opts ...api.RaiseEventOptions) (err error) {
+	if c.tracer != nil {
+		var span trace.Span
+		ctx, span = c.tracer.StartRaiseEvent(ctx, eventName, string(id))
+		defer func() { dttrace.EndClientSpan(span, err) }()
+	}
 	req := &protos.RaiseEventRequest{InstanceId: string(id), Name: eventName}
 	for _, configure := range opts {
 		if err := configure(req, c.converter); err != nil {
 			return fmt.Errorf("failed to configure raise event request: %w", api.WrapInvalidArgument(err))
 		}
-	}
-	if c.tracer != nil {
-		var span trace.Span
-		ctx, span = c.tracer.StartRaiseEvent(ctx, eventName, string(id))
-		defer func() { dttrace.EndClientSpan(span, err) }()
 	}
 	req.Input, err = largepayload.Externalize(ctx, c.largePayloads, req.Input)
 	if err != nil {

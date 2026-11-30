@@ -150,6 +150,37 @@ func TestClientTracingFailedCallsMarkSpansAsErrors(t *testing.T) {
 	}
 }
 
+func TestClientTracingOptionFailuresMarkSpansAsErrors(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	fake := &tracingSchedulerClient{}
+	client := newTracedClient(fake, WithTracerProvider(provider))
+	unserializable := make(chan int)
+
+	_, err := client.ScheduleNewOrchestration(context.Background(), "Orch", api.WithInput(unserializable))
+	require.ErrorIs(t, err, api.ErrInvalidArgument)
+	_, err = client.ScheduleNewOrchestration(context.Background(), "Orch", api.WithInstanceID("@counter@key"))
+	require.ErrorIs(t, err, api.ErrInvalidArgument)
+	err = client.RaiseEvent(context.Background(), "instance-1", "Approved", api.WithEventPayload(unserializable))
+	require.ErrorIs(t, err, api.ErrInvalidArgument)
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 3)
+	for _, span := range spans {
+		require.Equal(t, trace.SpanKindProducer, span.SpanKind(), span.Name())
+		require.Equal(t, codes.Error, span.Status().Code, span.Name())
+		require.Len(t, span.Events(), 1)
+		require.Equal(t, "exception", span.Events()[0].Name)
+	}
+	require.Equal(t, "create_orchestration:Orch", spans[0].Name())
+	require.Equal(t, "create_orchestration:Orch", spans[1].Name())
+	require.Empty(t, spanAttribute(spans[1], "durabletask.task.instance_id"), "no generated ID for a rejected request")
+	require.Equal(t, "orchestration_event:Approved", spans[2].Name())
+	require.Equal(t, "instance-1", spanAttribute(spans[2], "durabletask.event.target_instance_id"))
+	require.Nil(t, fake.start, "no RPC after an option failure")
+	require.Nil(t, fake.event, "no RPC after an option failure")
+}
+
 func TestClientTracingUnsampledCallerPropagatesProducerContext(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
