@@ -65,3 +65,27 @@ func TestNewClientAppliesTrailingClientOptions(t *testing.T) {
 	propagated := helpers.SpanContextFromTraceContext(server.start.ParentTraceContext)
 	require.Equal(t, spans[0].SpanContext().SpanID(), propagated.SpanID())
 }
+
+func TestNewClientOptionsOverrideConflictingClientOptions(t *testing.T) {
+	server := new(startRecordingServer)
+	listener, stop := startBufconnServer(t, server)
+	defer stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	options := insecureBufconnOptions(t, listener)
+	options.DataConverter = prefixedConverter{}
+	options.Versioning = &task.VersioningOptions{DefaultVersion: "1.0"}
+
+	client, err := NewClient(ctx, options, api.DefaultLogger(),
+		durabletaskclient.WithDataConverter(api.JSONDataConverter{}),
+		durabletaskclient.WithDefaultVersion("2.0"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+	_, err = client.ScheduleNewOrchestration(ctx, "Orch", api.WithInput("hello"))
+	require.NoError(t, err)
+
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	require.Equal(t, `converter:"hello"`, server.start.GetInput().GetValue())
+	require.Equal(t, "1.0", server.start.GetVersion().GetValue())
+}
