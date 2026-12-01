@@ -157,13 +157,14 @@ Failures get an error status. Successful spans leave the status unset.
 
 Without caller context, an orchestration becomes the root of a new trace. Its
 trace ID is derived from the orchestration's persisted identity, not from the
-base ID generator. Sampling follows the propagated trace flags and keeps
-tracestate, so unsampled orchestration trees stay unsampled. The worker
-evaluates root sampling again on each dispatch. Use a sampler whose decision
-depends only on the trace ID, such as the SDK's built-in parent-based and
-trace-ID-ratio samplers. Continue-as-new and rewind start a new orchestration
-span identity. A rewind that carries a parent trace context reparents the
-orchestration under that context.
+base ID generator. With the default parent-based sampler, sampling follows the
+propagated trace flags and keeps tracestate, so unsampled orchestration trees
+stay unsampled. Custom base samplers also control child-span decisions; use
+`sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))` for ratio sampling that
+honors the caller's decision. Root sampling is evaluated again on each dispatch,
+so use a root sampler whose decision depends only on the trace ID.
+Continue-as-new and rewind start a new orchestration span identity. A rewind
+that carries a parent trace context reparents the orchestration under that context.
 
 ## SDK parity
 
