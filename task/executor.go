@@ -426,9 +426,9 @@ func (te *taskExecutor) ExecuteEntity(
 		}
 		startedAt := time.Now().UTC()
 		isSignal := req.Properties[helpers.EntitySignalProperty(operation.RequestId)].GetBoolValue()
-		spanContext := dttrace.EntityOperationSpanContext(ctx, i, operation.RequestId)
+		span := dttrace.EntityOperationSpan(ctx, i, operation.RequestId)
 		operationCtx := te.newEntityContext(
-			ctx, entityID, operation, state, nextActionID, startedAt, isSignal, spanContext)
+			ctx, entityID, operation, state, nextActionID, startedAt, isSignal, span)
 		output, operationErr := invokeEntity(batch.Entity, operationCtx)
 		endedAt := time.Now().UTC()
 
@@ -480,13 +480,15 @@ func (te *taskExecutor) newEntityContext(
 	nextActionID int32,
 	currentTime time.Time,
 	isSignal bool,
-	spanContext trace.SpanContext,
+	span trace.Span,
 ) *EntityContext {
 	ctx = api.ContextWithFields(ctx, te.contextFields)
-	if spanContext.IsValid() {
+	var spanContext trace.SpanContext
+	if span != nil {
 		// The operation span is reconstructed after the batch is accepted;
 		// handlers see its reserved, non-recording identity.
-		ctx = trace.ContextWithSpanContext(ctx, spanContext)
+		spanContext = span.SpanContext()
+		ctx = trace.ContextWithSpan(ctx, span)
 	}
 	ctx = api.WithEntityContextInfo(ctx, api.EntityContextInfo{
 		EntityID:  entityID,

@@ -638,7 +638,8 @@ func TestWorkerTracingEntityHandlerSpanContext(t *testing.T) {
 			registry := task.NewTaskRegistry()
 			require.NoError(t, registry.AddEntityN("counter", func(ctx *task.EntityContext) (any, error) {
 				handlerContext = trace.SpanContextFromContext(ctx.Context())
-				_, span := h.provider.Tracer("app").Start(ctx.Context(), "app")
+				// Discover the provider from the context, as otelhttp does.
+				_, span := trace.SpanFromContext(ctx.Context()).TracerProvider().Tracer("app").Start(ctx.Context(), "app")
 				appContext = span.SpanContext()
 				span.End()
 				if err := ctx.SignalEntity(api.NewEntityID("other", "key"), "ping", nil); err != nil {

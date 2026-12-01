@@ -55,7 +55,8 @@ var ErrUnsupportedTracerProvider = errors.New(
 
 // Tracer emits Durable Task spans through a validated tracer provider.
 type Tracer struct {
-	tracer trace.Tracer
+	provider trace.TracerProvider
+	tracer   trace.Tracer
 }
 
 // NewTracer validates that provider honors persisted span IDs and answers
@@ -68,7 +69,7 @@ func NewTracer(provider trace.TracerProvider) (*Tracer, error) {
 	if err := checkReconstruction(tracer); err != nil {
 		return nil, err
 	}
-	return &Tracer{tracer: tracer}, nil
+	return &Tracer{provider: provider, tracer: tracer}, nil
 }
 
 // checkReconstruction starts a probe span under an unsampled parent. The
@@ -310,13 +311,17 @@ type Orchestration struct {
 	failedChildren map[int32]struct{}
 	timers         map[int32]createdTimer
 	newSends       map[int32]pendingSpan
-	acceptedSends  map[int32]struct{}
 	entityCalls    map[string]entityCall
 	entitySignals  map[int32]entitySignal
-	entityAcks     map[entitySignalKey]struct{}
-	pending        []pendingSpan
-	responseTime   time.Time
-	emitted        bool
+	// history is this dispatch's past and new events. The acknowledgement
+	// sets are built from it only when a replayed send or signal needs them.
+	history       [][]*protos.HistoryEvent
+	acksLoaded    bool
+	acceptedSends map[int32]struct{}
+	entityAcks    map[entitySignalKey]struct{}
+	pending       []pendingSpan
+	responseTime  time.Time
+	emitted       bool
 
 	logicalOnce sync.Once
 	logical     trace.SpanContext
@@ -338,23 +343,10 @@ func (t *Tracer) StartOrchestration(
 		instanceID: instanceID,
 		scheduled:  make(map[int32]scheduledTask),
 		timers:     make(map[int32]createdTimer),
+		history:    eventLists,
 	}
 	for _, events := range eventLists {
 		for _, event := range events {
-			// An acknowledgement proves acceptance even when the turn budget
-			// prevents the replay engine from consuming it in this dispatch.
-			if event.GetEventSent() != nil {
-				if o.acceptedSends == nil {
-					o.acceptedSends = make(map[int32]struct{})
-				}
-				o.acceptedSends[event.EventId] = struct{}{}
-			}
-			if signaled := event.GetEntityOperationSignaled(); signaled != nil {
-				if o.entityAcks == nil {
-					o.entityAcks = make(map[entitySignalKey]struct{})
-				}
-				o.entityAcks[entitySignalKey{eventID: event.EventId, requestID: signaled.RequestId}] = struct{}{}
-			}
 			if started := event.GetExecutionStarted(); started != nil {
 				o.started = true
 				o.name = started.GetName()
@@ -692,12 +684,40 @@ func (o *Orchestration) ConfirmSendEvent(eventID int32, replaying bool) {
 	delete(o.newSends, eventID)
 }
 
+// loadAcks indexes the send and entity-signal acknowledgements anywhere in
+// this dispatch's history. An acknowledgement proves acceptance even when the
+// turn budget or a suspension prevents the replay engine from consuming it in
+// this dispatch.
+func (o *Orchestration) loadAcks() {
+	if o.acksLoaded {
+		return
+	}
+	o.acksLoaded = true
+	for _, events := range o.history {
+		for _, event := range events {
+			if event.GetEventSent() != nil {
+				if o.acceptedSends == nil {
+					o.acceptedSends = make(map[int32]struct{})
+				}
+				o.acceptedSends[event.EventId] = struct{}{}
+			}
+			if signaled := event.GetEntityOperationSignaled(); signaled != nil {
+				if o.entityAcks == nil {
+					o.entityAcks = make(map[entitySignalKey]struct{})
+				}
+				o.entityAcks[entitySignalKey{eventID: event.EventId, requestID: signaled.RequestId}] = struct{}{}
+			}
+		}
+	}
+}
+
 // sendSpan returns the span for a SendEvent action left in an accepted
 // response, or false when an earlier response already exported it.
 func (o *Orchestration) sendSpan(action *protos.OrchestratorAction) (pendingSpan, bool) {
 	if span, ok := o.newSends[action.Id]; ok {
 		return span, true
 	}
+	o.loadAcks()
 	if _, ok := o.acceptedSends[action.Id]; ok {
 		return pendingSpan{}, false
 	}
