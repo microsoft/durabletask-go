@@ -607,7 +607,7 @@ Activity contexts expose the activity's own name, version, and task ID in
 from native history fields, including after sub-orchestration starts and
 ContinueAsNew version changes.
 
-The client sends the sampled caller trace context when it schedules an orchestration or signals an entity. The worker adds separate action trace contexts for the service-owned activity and sub-orchestration spans. The worker does not emit duplicate local Durable Task spans. V2 entity requests do not carry per-operation trace context, so entity-emitted actions cannot inherit it.
+The client sends the caller's trace context, including its sampling decision and tracestate, when it schedules an orchestration or signals an entity. The worker adds separate action trace contexts for the service-owned activity and sub-orchestration spans. The worker does not emit duplicate local Durable Task spans. V2 entity requests do not carry per-operation trace context, so entity-emitted actions cannot inherit it.
 
 Use `task.OrchestrationOptions.MaxEventsPerTurn` to limit the new events in one turn. If the worker uses only part of a batch, it sets `numEventsProcessed`. DTS then keeps the remaining events for the next replay. This count obeys the DTS work-item rules. The orchestration control markers do not count against the limit.
 
@@ -632,7 +632,7 @@ accounts. See [large payload configuration](./durabletaskscheduler/README.md#lar
 
 ## Distributed tracing
 
-The SDK sends the W3C trace context of a sampled caller when it schedules an orchestration. DTS owns the spans for the orchestrations, activities, timers, and sub-orchestrations. Your application code can use standard [OpenTelemetry](https://opentelemetry.io/) instrumentation. Use it for caller spans, custom activity spans, and outbound dependencies.
+The SDK sends the caller's W3C trace context, including an unsampled decision, when it schedules an orchestration. DTS owns the spans for the orchestrations, activities, timers, and sub-orchestrations. Your application code can use standard [OpenTelemetry](https://opentelemetry.io/) instrumentation. Use it for caller spans, custom activity spans, and outbound dependencies.
 
 When DTS supplies an activity trace parent, the SDK restores it on
 `ActivityContext.Context()` without creating another durable-operation span.

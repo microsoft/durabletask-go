@@ -168,10 +168,11 @@ func (s *Server) leaseOrchestrationLocked(inst *instance, streamID uint64) *prot
 	}
 	token := newID()
 	request := &protos.OrchestratorRequest{
-		InstanceId:  inst.id,
-		ExecutionId: wrapperspb.String(inst.executionID),
-		PastEvents:  slices.Clone(inst.history),
-		NewEvents:   events,
+		InstanceId:                inst.id,
+		ExecutionId:               wrapperspb.String(inst.executionID),
+		PastEvents:                slices.Clone(inst.history),
+		NewEvents:                 events,
+		OrchestrationTraceContext: inst.spanContext,
 		// Entity messages are delivered in order, so no reorder window is needed.
 		EntityParameters: &protos.OrchestratorEntityParameters{EntityMessageReorderWindow: durationpb.New(0)},
 	}
@@ -436,6 +437,9 @@ func (s *Server) CompleteOrchestratorTask(_ context.Context, resp *protos.Orches
 
 	inst.customStatus = resp.GetCustomStatus()
 	inst.updatedAt = time.Now()
+	if resp.GetOrchestrationTraceContext() != nil {
+		inst.spanContext = resp.GetOrchestrationTraceContext()
+	}
 	if rewind != nil {
 		if err := s.validateRewindChildrenLocked(inst, rewind.GetNewHistory(), make(map[*instance]bool)); err != nil {
 			s.failRewindLocked(inst, rewindValidationFailure(err))
