@@ -271,9 +271,21 @@ processing and retirement after a timed-out shutdown. Factories and application
 handlers must cooperate with cancellation, and ownership closers must return
 promptly.
 
-Reconnect and RPC retry delays are deterministic and always stay within
-`[baseDelay, maxDelay]`. A stream that delivers at least one message before it
-ends is treated as a drain and restarts the schedule at the base delay; a stream
+DTS workers (including `Client.StartWorkItemListener`) reconnect if they cannot
+confirm abandonment, even if health pings keep arriving. They stop dispatching
+from the affected stream and give other accepted work up to 30 seconds to settle
+before disconnecting. Disconnect releases outstanding leases for redelivery;
+it does not cancel handlers, so a long-running activity may overlap its retry.
+Successful abandonment and `NotFound` (ownership already lost) do not trigger
+recovery. Generic gRPC workers can opt in with
+`client.WithWorkerReconnectOnUnconfirmedAbandonment(true)` only if their backend
+releases deliveries on disconnect and rejects stale completion tokens.
+
+Reconnect and RPC retry delays stay within `[baseDelay, maxDelay]`. Repeated
+settlement reconnects back off until a completion or abandonment succeeds;
+health pings alone do not reset that backoff. For other disconnects, a stream
+that delivers at least one message before it ends restarts the schedule at the
+base delay; a stream
 that stays silent past `WithWorkerSilentDisconnectTimeout` before its first
 message is treated as poisoned and keeps escalating.
 

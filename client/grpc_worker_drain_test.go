@@ -81,6 +81,138 @@ type cancelOnIntakeCheckContext struct {
 	cancel context.CancelFunc
 }
 
+// Each generation gets an independent fake sidecar with healthy intake and an
+// unavailable settlement path. Tests can restore individual RPCs between calls.
+func settlementWorker(t *testing.T, opts ...TaskHubGrpcWorkerOption) (*TaskHubGrpcWorker, <-chan *fakeSchedulerClient) {
+	t.Helper()
+	opts = append(opts, WithWorkerTransientRetryPolicy(1, time.Millisecond, time.Millisecond), WithWorkerSilentDisconnectTimeout(time.Hour))
+	worker := newFakeWorker(t, nil, opts...)
+	opened := make(chan *fakeSchedulerClient, 8)
+	worker.clientFactory = func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+		failure := status.Error(codes.Unavailable, "settlement unavailable")
+		c := &fakeSchedulerClient{stream: newFakeWorkItemStream(8), activityCompletionErr: failure, activityAbandonErr: failure}
+		opened <- c
+		return c, nil, nil
+	}
+	t.Cleanup(func() { require.NoError(t, worker.Shutdown(context.Background())) })
+	return worker, opened
+}
+
+func TestWorkerSettlementRecoveryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		waits := &recordedWaits{}
+		w, opened := settlementWorker(t, WithWorkerReconnectOnUnconfirmedAbandonment(true), withRecordedWaits(waits))
+		require.NoError(t, w.Start(context.Background()))
+		for i := range 3 {
+			c := awaitCompletionTest(t, opened)
+			c.stream.results <- fakeWorkItemResult{item: &protos.WorkItem{Request: &protos.WorkItem_HealthPing{}}}
+			if i == 2 {
+				// A confirmed abandonment resets the schedule; a ping does not.
+				failure := c.activityAbandonErr
+				c.activityAbandonErr = nil
+				c.stream.results <- completionTestActivity("confirmed")
+				synctest.Wait()
+				c.activityAbandonErr = failure
+			}
+			c.stream.results <- completionTestActivity("unconfirmed")
+			synctest.Wait()
+		}
+		require.Equal(t, []time.Duration{time.Millisecond, 2 * time.Millisecond, time.Millisecond}, waits.snapshot())
+	})
+}
+
+func TestWorkerDoesNotRecoverOnLostOwnershipOrWithoutOptIn(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		opts        []TaskHubGrpcWorkerOption
+		abandonCode codes.Code
+	}{
+		{name: "generic worker default", abandonCode: codes.Unavailable},
+		{name: "abandonment NotFound", opts: []TaskHubGrpcWorkerOption{WithWorkerReconnectOnUnconfirmedAbandonment(true)}, abandonCode: codes.NotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, opened := settlementWorker(t, tt.opts...)
+				require.NoError(t, w.Start(context.Background()))
+				c := awaitCompletionTest(t, opened)
+				c.activityAbandonErr = status.Error(tt.abandonCode, "abandon")
+				c.stream.results <- completionTestActivity("failed")
+				synctest.Wait()
+				require.Equal(t, 1, c.activityAbandons)
+				require.NoError(t, c.stream.ctx.Err())
+				c.activityCompletionErr = nil
+				c.stream.results <- completionTestActivity("next")
+				synctest.Wait()
+				require.Len(t, c.activityCompletions, 2)
+				require.Equal(t, "next", c.activityCompletions[1].CompletionToken)
+				require.Empty(t, opened)
+			})
+		})
+	}
+}
+
+func TestWorkerSettlementRecoveryDrainsOnlyFailingGeneration(t *testing.T) {
+	for _, mode := range []string{"drained", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, opened := settlementWorker(t, WithWorkerReconnectOnUnconfirmedAbandonment(true),
+					WithMaxConcurrentActivityWorkItems(3), withRecordedWaits(&recordedWaits{}))
+				releaseSlow, releaseFailures := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(releaseSlow) })
+				defer release()
+				w.executor = &recordingExecutor{executeActivity: func(ctx context.Context, id api.InstanceID, _ *protos.HistoryEvent) (*protos.HistoryEvent, error) {
+					switch id {
+					case "slow":
+						<-releaseSlow
+						if ctx.Err() != nil {
+							t.Error("reconnect canceled an in-flight handler")
+						}
+					case "failure1", "failure2":
+						<-releaseFailures
+					default:
+						t.Errorf("dispatched %q during drain", id)
+					}
+					return nil, nil
+				}}
+				require.NoError(t, w.Start(context.Background()))
+				c := awaitCompletionTest(t, opened)
+				for _, token := range []string{"slow", "failure1", "failure2"} {
+					c.stream.results <- completionTestActivity(token)
+				}
+				if mode == "deadline" {
+					c.stream.results <- completionTestActivity("waiting-for-slot")
+				}
+				synctest.Wait()
+				close(releaseFailures)
+				synctest.Wait()
+				require.Equal(t, 2, c.activityAbandons)
+				require.NoError(t, c.stream.ctx.Err(), "both failures must leave the slow handler's lease intact")
+				require.Empty(t, opened)
+
+				if mode == "deadline" {
+					time.Sleep(settlementDrainTimeout - time.Millisecond)
+					require.NoError(t, c.stream.ctx.Err())
+					time.Sleep(time.Millisecond)
+				} else {
+					// The outstanding Recv returns after admission closed. Do
+					// not execute it or interrupt the slow handler's lease.
+					c.stream.results <- completionTestActivity("racing-receive")
+					synctest.Wait()
+					require.NoError(t, c.stream.ctx.Err())
+					c.activityCompletionErr = nil
+					release()
+				}
+				next := awaitCompletionTest(t, opened)
+				require.ErrorIs(t, c.stream.ctx.Err(), context.Canceled)
+				release() // A late failure on the old generation must not close the new one.
+				synctest.Wait()
+				require.NoError(t, next.stream.ctx.Err())
+				require.Empty(t, opened)
+			})
+		})
+	}
+}
+
 func (c cancelOnIntakeCheckContext) Err() error {
 	c.cancel()
 	return c.Context.Err()
@@ -114,7 +246,10 @@ func TestWorkerCanceledDispatchWaitsForAbandonment(t *testing.T) {
 							close(started)
 							<-release
 						},
-						func(context.Context) { t.Error("work was executed after logical intake stop") })
+						func(context.Context) workItemSettlement {
+							t.Error("work was executed after logical intake stop")
+							return workItemUnsettled
+						})
 				}()
 				synctest.Wait()
 				if phase == "waiting for slot" {
@@ -413,7 +548,10 @@ func TestWorkerStoppedDispatchDoesNotExecuteEvenWithFreeSlot(t *testing.T) {
 		var abandoned bool
 		err := worker.dispatch(run, connection, run.activitySlots,
 			func(context.Context) { abandoned = true },
-			func(context.Context) { t.Error("work was executed after logical intake stop") })
+			func(context.Context) workItemSettlement {
+				t.Error("work was executed after logical intake stop")
+				return workItemUnsettled
+			})
 		require.ErrorIs(t, err, context.Canceled)
 		require.True(t, abandoned)
 		require.Empty(t, run.activitySlots)

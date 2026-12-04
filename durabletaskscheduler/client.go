@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/durabletask-go/api"
 	durabletaskclient "github.com/microsoft/durabletask-go/client"
 	"github.com/microsoft/durabletask-go/internal/protos"
+	"github.com/microsoft/durabletask-go/task"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -81,6 +82,18 @@ func NewClient(
 		connection:        connection,
 		converter:         api.NormalizeDataConverter(prepared.DataConverter),
 	}, nil
+}
+
+// StartWorkItemListener starts a worker borrowing the client's intake with DTS
+// stream recovery enabled. Supply separate, caller-owned completion transports
+// with [durabletaskclient.WithWorkerCompletionTransports].
+func (c *Client) StartWorkItemListener(
+	ctx context.Context,
+	registry *task.TaskRegistry,
+	options ...durabletaskclient.TaskHubGrpcWorkerOption,
+) error {
+	defaults := []durabletaskclient.TaskHubGrpcWorkerOption{durabletaskclient.WithWorkerReconnectOnUnconfirmedAbandonment(true)}
+	return c.TaskHubGrpcClient.StartWorkItemListener(ctx, registry, append(defaults, options...)...)
 }
 
 func (c *Client) Close() error {

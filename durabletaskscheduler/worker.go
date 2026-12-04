@@ -40,6 +40,7 @@ func NewWorker(
 	}
 	configuredOptions := []durabletaskclient.TaskHubGrpcWorkerOption{
 		durabletaskclient.WithWorkerHelloTimeout(prepared.HelloTimeout),
+		durabletaskclient.WithWorkerReconnectOnUnconfirmedAbandonment(true),
 		durabletaskclient.WithWorkerDataConverter(prepared.DataConverter),
 		durabletaskclient.WithMaximumTimerInterval(prepared.MaximumTimerInterval),
 		durabletaskclient.WithMaxOrchestratorCompletionBytes(completionLimit),
