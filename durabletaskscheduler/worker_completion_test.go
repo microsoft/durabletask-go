@@ -33,6 +33,12 @@ type workerCompletionObservation struct {
 	response *protos.ActivityResponse
 }
 
+// Client embeds *TaskHubGrpcClient: its value method set included the listener
+// before DTS enabled stream recovery. Do not narrow that set to *Client.
+var _ interface {
+	StartWorkItemListener(context.Context, *task.TaskRegistry, ...durabletaskclient.TaskHubGrpcWorkerOption) error
+} = Client{}
+
 // Keep intake healthy. Only the first activity delivery's settlement RPCs
 // fail; the in-memory service itself owns leases, redelivery and fresh tokens.
 type settlementTestServer struct {

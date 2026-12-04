@@ -50,10 +50,17 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 			w.logger.Warn("unconfirmed work item abandonment; draining the gRPC stream before reconnecting")
 			select {
 			case <-connection.recoveryDrained:
+			case <-run.intakeCtx.Done():
 			case <-time.After(settlementDrainTimeout):
-				w.logger.Warn("settlement drain timed out; outstanding work may be redelivered")
+				if run.intakeCtx.Err() == nil {
+					w.logger.Warn("settlement drain timed out; outstanding work may be redelivered")
+					connection.cancelStream()
+					return
+				}
 			}
-			connection.cancelStream()
+			// Graceful shutdown takes precedence over reconnect. Keep leases
+			// until the remaining handlers finish or shutdown cancels processing.
+			connection.stopIntake()
 		}
 	}()
 	defer func() {
@@ -233,13 +240,19 @@ func (w *TaskHubGrpcWorker) dispatch(
 ) error {
 	select {
 	case slots <- struct{}{}:
-	case <-connection.recoveryRequested:
-		connection.finishWorkItem(run)
-		return errSettlementRecovery
-	case <-run.intakeCtx.Done():
-		defer connection.finishWorkItem(run)
-		abandon(run.processingCtx)
-		return run.intakeCtx.Err()
+	default:
+		// Only register a waiter on the stop channels if admission blocks.
+		// The checks below also cover cancellation racing a free slot.
+		select {
+		case slots <- struct{}{}:
+		case <-connection.recoveryRequested:
+			connection.finishWorkItem(run)
+			return errSettlementRecovery
+		case <-run.intakeCtx.Done():
+			defer connection.finishWorkItem(run)
+			abandon(run.processingCtx)
+			return run.intakeCtx.Err()
+		}
 	}
 
 	if err := run.intakeCtx.Err(); err != nil {

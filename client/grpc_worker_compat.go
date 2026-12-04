@@ -7,6 +7,15 @@ import (
 	"github.com/microsoft/durabletask-go/task"
 )
 
+// WithListenerReconnectOnUnconfirmedAbandonment sets the default for
+// [WithWorkerReconnectOnUnconfirmedAbandonment] on workers started through
+// [TaskHubGrpcClient.StartWorkItemListener]. Per-start options take precedence.
+func WithListenerReconnectOnUnconfirmedAbandonment(enabled bool) TaskHubGrpcClientOption {
+	return func(c *TaskHubGrpcClient) {
+		c.listenerRecoverUnsettled = enabled
+	}
+}
+
 // StartWorkItemListener starts a worker borrowing the client's intake
 // connection. WithWorkerCompletionTransports must supply separate caller-owned
 // completion channels. Prefer a dedicated owned worker for DTS applications.
@@ -27,6 +36,9 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(
 	listenerOptions := []TaskHubGrpcWorkerOption{WithWorkerDataConverter(c.converter)}
 	if c.largePayloads != nil {
 		listenerOptions = append(listenerOptions, WithWorkerLargePayloads(c.largePayloads))
+	}
+	if c.listenerRecoverUnsettled {
+		listenerOptions = append(listenerOptions, WithWorkerReconnectOnUnconfirmedAbandonment(true))
 	}
 	listenerOptions = append(listenerOptions, workerOptions...)
 	worker, err := NewTaskHubGrpcWorker(c.connection, registry, c.logger, listenerOptions...)

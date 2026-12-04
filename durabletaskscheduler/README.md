@@ -281,6 +281,13 @@ recovery. Generic gRPC workers can opt in with
 `client.WithWorkerReconnectOnUnconfirmedAbandonment(true)` only if their backend
 releases deliveries on disconnect and rejects stale completion tokens.
 
+Workers can be upgraded or rolled back independently: recovery changes neither
+the wire protocol nor orchestration history. A worker only releases leases on
+its own stream; another worker of either version can receive the redelivery.
+An older worker can still hold an unsettled delivery until its stream ends.
+During a rolling restart, graceful shutdown takes precedence over the 30-second
+recovery timer. Activities with external side effects should be idempotent.
+
 Reconnect and RPC retry delays stay within `[baseDelay, maxDelay]`. Repeated
 settlement reconnects back off until a completion or abandonment succeeds;
 health pings alone do not reset that backoff. For other disconnects, a stream

@@ -152,7 +152,7 @@ func TestWorkerDoesNotRecoverOnLostOwnershipOrWithoutOptIn(t *testing.T) {
 }
 
 func TestWorkerSettlementRecoveryDrainsOnlyFailingGeneration(t *testing.T) {
-	for _, mode := range []string{"drained", "deadline"} {
+	for _, mode := range []string{"drained", "deadline", "graceful shutdown"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w, opened := settlementWorker(t, WithWorkerReconnectOnUnconfirmedAbandonment(true),
@@ -189,6 +189,18 @@ func TestWorkerSettlementRecoveryDrainsOnlyFailingGeneration(t *testing.T) {
 				require.NoError(t, c.stream.ctx.Err(), "both failures must leave the slow handler's lease intact")
 				require.Empty(t, opened)
 
+				if mode == "graceful shutdown" {
+					stopped := make(chan error, 1)
+					go func() { stopped <- w.Shutdown(context.Background()) }()
+					synctest.Wait()
+					time.Sleep(2 * settlementDrainTimeout)
+					require.NoError(t, c.stream.ctx.Err(), "shutdown must retain the slow handler's lease")
+					c.activityCompletionErr = nil
+					release()
+					require.NoError(t, awaitCompletionTest(t, stopped))
+					require.Empty(t, opened)
+					return
+				}
 				if mode == "deadline" {
 					time.Sleep(settlementDrainTimeout - time.Millisecond)
 					require.NoError(t, c.stream.ctx.Err())

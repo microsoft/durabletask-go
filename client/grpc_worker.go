@@ -605,7 +605,11 @@ func (c *grpcWorkerConnection) recordSettlement(outcome workItemSettlement) {
 	}
 	switch outcome {
 	case workItemCompleted, workItemAbandoned:
-		c.settled.Store(true)
+		// One successful settlement is enough to reset backoff for this
+		// generation. Avoid a contended write for every successful delivery.
+		if !c.settled.Load() {
+			c.settled.Store(true)
+		}
 		return
 	case workItemOwnershipLost:
 		return
