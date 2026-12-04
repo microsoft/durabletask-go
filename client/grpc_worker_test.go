@@ -99,6 +99,7 @@ type fakeSchedulerClient struct {
 	entityCompletions        []*protos.EntityBatchResult
 	completeOrchestratorErr  error
 	activityCompletionErr    error
+	activityAbandonErr       error
 	entityCompletionErr      error
 	orchestrationAbandons    int
 	activityAbandons         int
@@ -183,7 +184,7 @@ func (c *fakeSchedulerClient) AbandonTaskActivityWorkItem(
 	c.mu.Lock()
 	c.activityAbandons++
 	c.mu.Unlock()
-	return &protos.AbandonActivityTaskResponse{}, nil
+	return &protos.AbandonActivityTaskResponse{}, c.activityAbandonErr
 }
 
 func (c *fakeSchedulerClient) AbandonTaskEntityWorkItem(

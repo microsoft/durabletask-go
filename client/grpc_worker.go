@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/microsoft/durabletask-go/api"
@@ -29,7 +30,10 @@ import (
 var (
 	ErrTaskHubGrpcWorkerAlreadyRunning = errors.New("gRPC worker is already running")
 	errSilentDisconnect                = errors.New("work item stream was silent beyond the configured timeout")
+	errSettlementRecovery              = errors.New("reconnecting work item stream after unconfirmed abandonment")
 )
+
+const settlementDrainTimeout = 30 * time.Second
 
 // maxWorkerConcurrency is the largest concurrency limit representable on the
 // GetWorkItems wire contract, whose fields are 32-bit.
@@ -102,6 +106,7 @@ type taskHubGrpcWorkerOptions struct {
 	rpcTimeout                      time.Duration
 	reconnectBaseDelay              time.Duration
 	reconnectMaxDelay               time.Duration
+	recoverUnsettled                bool
 	transientRetryMaxAttempts       int
 	transientRetryBaseDelay         time.Duration
 	transientRetryMaxDelay          time.Duration
@@ -320,6 +325,17 @@ func WithWorkerReconnectBackoff(baseDelay, maxDelay time.Duration) TaskHubGrpcWo
 		}
 		options.reconnectBaseDelay = baseDelay
 		options.reconnectMaxDelay = maxDelay
+		return nil
+	}
+}
+
+// WithWorkerReconnectOnUnconfirmedAbandonment controls whether the worker drains
+// and reconnects a stream when it cannot confirm abandonment. Enable only for
+// backends that release deliveries on disconnect and reject stale completion
+// tokens. The DTS worker enables this by default; generic workers do not.
+func WithWorkerReconnectOnUnconfirmedAbandonment(enabled bool) TaskHubGrpcWorkerOption {
+	return func(options *taskHubGrpcWorkerOptions) error {
+		options.recoverUnsettled = enabled
 		return nil
 	}
 }
@@ -571,10 +587,48 @@ type grpcWorkerConnection struct {
 	cancelStream context.CancelFunc
 	closer       io.Closer
 
-	pendingMu        sync.Mutex
-	pendingChanged   *sync.Cond
-	pendingWorkItems int
-	intakeClosed     bool
+	pendingMu         sync.Mutex
+	pendingChanged    *sync.Cond
+	pendingWorkItems  int
+	intakeClosed      bool
+	recoveryRequested chan struct{}
+	recoveryDrained   chan struct{}
+	settled           atomic.Bool
+}
+
+// recordSettlement runs while the delivery is still registered. Closing intake
+// under the receipt lock makes the final zero count conclusive: a racing Recv
+// cannot start another handler after we decide to release the stream's leases.
+func (c *grpcWorkerConnection) recordSettlement(outcome workItemSettlement) {
+	if c.recoveryRequested == nil {
+		return
+	}
+	switch outcome {
+	case workItemCompleted, workItemAbandoned:
+		// One successful settlement is enough to reset backoff for this
+		// generation. Avoid a contended write for every successful delivery.
+		if !c.settled.Load() {
+			c.settled.Store(true)
+		}
+		return
+	case workItemOwnershipLost:
+		return
+	}
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if !c.intakeClosed {
+		c.intakeClosed = true
+		close(c.recoveryRequested)
+	}
+}
+
+func (c *grpcWorkerConnection) recovering() bool {
+	select {
+	case <-c.recoveryRequested:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *grpcWorkerConnection) registerWorkItem(run *grpcWorkerRun) bool {
@@ -591,8 +645,13 @@ func (c *grpcWorkerConnection) registerWorkItem(run *grpcWorkerRun) bool {
 func (c *grpcWorkerConnection) finishWorkItem(run *grpcWorkerRun) {
 	c.pendingMu.Lock()
 	c.pendingWorkItems--
-	if c.pendingWorkItems == 0 && c.pendingChanged != nil {
-		c.pendingChanged.Broadcast()
+	if c.pendingWorkItems == 0 {
+		if c.pendingChanged != nil {
+			c.pendingChanged.Broadcast()
+		}
+		if c.recovering() {
+			close(c.recoveryDrained)
+		}
 	}
 	c.pendingMu.Unlock()
 	run.pending.Done()
@@ -1143,6 +1202,7 @@ func (w *TaskHubGrpcWorker) runLoop(run *grpcWorkerRun, connection *grpcWorkerCo
 		w.options.reconnectRandom,
 	)
 	var previousRetirement <-chan struct{}
+	nextSettlementDelay := reconnectBackoff.base
 	for {
 		observedMessage, err := w.consumeConnection(run, connection)
 		retirement := w.retireConnection(run, connection)
@@ -1179,6 +1239,14 @@ func (w *TaskHubGrpcWorker) runLoop(run *grpcWorkerRun, connection *grpcWorkerCo
 				"gRPC work item stream stayed silent for %v before delivering any message; treating it as poisoned",
 				w.options.silentDisconnectTimeout,
 			)
+		}
+		if connection.settled.Load() {
+			nextSettlementDelay = reconnectBackoff.base
+		}
+		if errors.Is(err, errSettlementRecovery) {
+			// Pings prove intake is healthy, not that settlement has recovered.
+			reconnectBackoff.current = max(reconnectBackoff.current, nextSettlementDelay)
+			nextSettlementDelay = doubleDurationBounded(nextSettlementDelay, reconnectBackoff.max)
 		}
 
 		for {
@@ -1254,12 +1322,17 @@ func (w *TaskHubGrpcWorker) connect(ctx context.Context) (*grpcWorkerConnection,
 		return nil, closeOnError(fmt.Errorf("failed to open gRPC work item stream: %w", err))
 	}
 
-	return &grpcWorkerConnection{
+	connection := &grpcWorkerConnection{
 		client:       client,
 		stream:       stream,
 		cancelStream: cancelStream,
 		closer:       closer,
-	}, nil
+	}
+	if w.options.recoverUnsettled {
+		connection.recoveryRequested = make(chan struct{})
+		connection.recoveryDrained = make(chan struct{})
+	}
+	return connection, nil
 }
 
 func setWorkerCapability(capabilities []WorkerCapability, capability WorkerCapability, enabled bool) []WorkerCapability {
@@ -1438,7 +1511,7 @@ func isTransientWorkerError(err error) bool {
 	if errors.Is(err, ErrStreamedHistoryLimitExceeded) {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, errSilentDisconnect) {
+	if errors.Is(err, io.EOF) || errors.Is(err, errSilentDisconnect) || errors.Is(err, errSettlementRecovery) {
 		return true
 	}
 	grpcStatus, ok := status.FromError(err)

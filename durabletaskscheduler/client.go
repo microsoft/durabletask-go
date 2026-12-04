@@ -71,6 +71,7 @@ func NewClient(
 	configuredOptions := []durabletaskclient.TaskHubGrpcClientOption{
 		durabletaskclient.WithLargePayloads(prepared.LargePayloads),
 		durabletaskclient.WithDataConverter(prepared.DataConverter),
+		durabletaskclient.WithListenerReconnectOnUnconfirmedAbandonment(true),
 	}
 	if prepared.Versioning != nil && prepared.Versioning.DefaultVersion != "" {
 		configuredOptions = append(configuredOptions, durabletaskclient.WithDefaultVersion(prepared.Versioning.DefaultVersion))
