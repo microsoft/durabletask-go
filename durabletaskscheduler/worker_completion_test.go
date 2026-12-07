@@ -5,11 +5,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/microsoft/durabletask-go/api"
 	durabletaskclient "github.com/microsoft/durabletask-go/client"
+	"github.com/microsoft/durabletask-go/internal/inmemory"
 	"github.com/microsoft/durabletask-go/internal/protos"
 	"github.com/microsoft/durabletask-go/task"
 	"github.com/stretchr/testify/require"
@@ -28,6 +31,113 @@ type workerCompletionObservation struct {
 	method   string
 	metadata metadata.MD
 	response *protos.ActivityResponse
+}
+
+// Client embeds *TaskHubGrpcClient: its value method set included the listener
+// before DTS enabled stream recovery. Do not narrow that set to *Client.
+var _ interface {
+	StartWorkItemListener(context.Context, *task.TaskRegistry, ...durabletaskclient.TaskHubGrpcWorkerOption) error
+} = Client{}
+
+// Keep intake healthy. Only the first activity delivery's settlement RPCs
+// fail; the in-memory service itself owns leases, redelivery and fresh tokens.
+type settlementTestServer struct {
+	*inmemory.Server
+	acceptAbandon bool
+	firstDelivery sync.Once
+	firstToken    string
+	intakes       atomic.Int32
+	failedCalls   atomic.Int32
+	abandons      atomic.Int32
+}
+
+func (s *settlementTestServer) GetWorkItems(req *protos.GetWorkItemsRequest, stream protos.TaskHubSidecarService_GetWorkItemsServer) error {
+	s.intakes.Add(1)
+	if err := stream.Send(&protos.WorkItem{Request: &protos.WorkItem_HealthPing{HealthPing: &protos.HealthPing{}}}); err != nil {
+		return err
+	}
+	return s.Server.GetWorkItems(req, stream)
+}
+
+func (s *settlementTestServer) CompleteActivityTask(ctx context.Context, req *protos.ActivityResponse) (*protos.CompleteTaskResponse, error) {
+	s.firstDelivery.Do(func() { s.firstToken = req.CompletionToken })
+	if req.CompletionToken == s.firstToken {
+		s.failedCalls.Add(1)
+		return nil, status.Error(codes.Unavailable, "completion unavailable")
+	}
+	return s.Server.CompleteActivityTask(ctx, req)
+}
+
+func (s *settlementTestServer) AbandonTaskActivityWorkItem(ctx context.Context, req *protos.AbandonActivityTaskRequest) (*protos.AbandonActivityTaskResponse, error) {
+	s.abandons.Add(1)
+	if s.acceptAbandon {
+		return s.Server.AbandonTaskActivityWorkItem(ctx, req)
+	}
+	return nil, status.Error(codes.Unavailable, "abandonment unavailable")
+}
+
+func TestDTSWorkerRecoversUnsettledActivity(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		listener      bool
+		acceptAbandon bool
+	}{
+		{name: "owned worker"},
+		{name: "borrowed listener", listener: true},
+		{name: "confirmed abandonment", acceptAbandon: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &settlementTestServer{Server: inmemory.NewServer(), acceptAbandon: tt.acceptAbandon}
+			defer server.Close()
+			listener, stop := startBufconnServer(t, server)
+			defer stop()
+			options, err := NewOptionsFromConnectionString("Endpoint=http://bufconn;TaskHub=default;Authentication=None")
+			require.NoError(t, err)
+			options.dialer = bufconnDialer(listener)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c, err := NewClient(ctx, options, nil)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, c.Close()) }()
+			r := task.NewTaskRegistry()
+			require.NoError(t, r.AddActivityN("echo", func(task.ActivityContext) (any, error) { return "done", nil }))
+			require.NoError(t, r.AddOrchestratorN("run", func(ctx *task.OrchestrationContext) (any, error) {
+				var output string
+				err := ctx.CallActivity("echo").Await(&output)
+				return output, err
+			}))
+			opts := []durabletaskclient.TaskHubGrpcWorkerOption{
+				durabletaskclient.WithWorkerTransientRetryPolicy(3, time.Millisecond, time.Millisecond),
+				durabletaskclient.WithWorkerReconnectBackoff(time.Millisecond, time.Millisecond),
+			}
+			if tt.listener {
+				completion, err := connect(options, clientRole, "")
+				require.NoError(t, err)
+				defer func() { require.NoError(t, completion.Close()) }()
+				opts = append(opts, durabletaskclient.WithWorkerCompletionTransports(completion))
+				require.NoError(t, c.StartWorkItemListener(ctx, r, opts...))
+				defer func() { require.NoError(t, c.StopWorkItemListener(context.Background())) }()
+			} else {
+				w, err := NewWorker(options, r, nil, opts...)
+				require.NoError(t, err)
+				require.NoError(t, w.Start(ctx))
+				defer func() { require.NoError(t, w.Shutdown(context.Background())) }()
+			}
+			id, err := c.ScheduleNewOrchestration(ctx, "run")
+			require.NoError(t, err)
+			result, err := c.WaitForOrchestrationCompletion(ctx, id, api.WithFetchPayloads(true))
+			require.NoError(t, err)
+			require.Equal(t, `"done"`, result.SerializedOutput)
+			require.EqualValues(t, 3, server.failedCalls.Load())
+			if tt.acceptAbandon {
+				require.EqualValues(t, 1, server.abandons.Load())
+				require.EqualValues(t, 1, server.intakes.Load())
+			} else {
+				require.EqualValues(t, 3, server.abandons.Load())
+				require.EqualValues(t, 2, server.intakes.Load())
+			}
+		})
+	}
 }
 
 type workerCompletionOptionsServer struct {

@@ -1,11 +1,62 @@
 package client
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"testing"
 
+	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/helpers"
+	"github.com/microsoft/durabletask-go/internal/protos"
 	"github.com/microsoft/durabletask-go/task"
+	"google.golang.org/grpc"
 )
+
+type benchmarkCompletionClient struct{ *fakeSchedulerClient }
+
+func (benchmarkCompletionClient) CompleteActivityTask(context.Context, *protos.ActivityResponse, ...grpc.CallOption) (*protos.CompleteTaskResponse, error) {
+	return &protos.CompleteTaskResponse{}, nil
+}
+
+// Measure receipt registration, slot admission, execution and settlement without
+// network latency or accumulating completed responses in the fake sidecar.
+func BenchmarkHealthyActivityDispatch(b *testing.B) {
+	for _, enabled := range []bool{false, true} {
+		b.Run(fmt.Sprintf("recovery=%t", enabled), func(b *testing.B) {
+			client := benchmarkCompletionClient{&fakeSchedulerClient{stream: newFakeWorkItemStream(0)}}
+			w, err := newTaskHubGrpcWorker(func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+				return client, nil, nil
+			}, task.NewTaskRegistry(), nil, WithWorkerReconnectOnUnconfirmedAbandonment(enabled))
+			if err != nil {
+				b.Fatal(err)
+			}
+			result := helpers.NewTaskCompletedEvent(1, nil)
+			w.executor = &recordingExecutor{executeActivity: func(context.Context, api.InstanceID, *protos.HistoryEvent) (*protos.HistoryEvent, error) {
+				return result, nil
+			}}
+			run := newRunLoopTestRun()
+			run.activitySlots = make(chan struct{}, 32)
+			defer run.cancelProcessing()
+			defer run.cancelIntake()
+			connection, err := w.connect(run.intakeCtx)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer connection.cancelStream()
+			instance := &protos.OrchestrationInstance{InstanceId: "instance"}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				connection.registerWorkItem(run)
+				if err := w.dispatchActivity(run, connection, "token", &protos.ActivityRequest{Name: "echo", OrchestrationInstance: instance}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			run.pending.Wait()
+		})
+	}
+}
 
 var workItemFilterBenchmarkSizes = [...]int{4, 64, 512}
 

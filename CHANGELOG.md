@@ -101,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DTS workers now reconnect when abandonment cannot be confirmed, so a healthy intake stream cannot hold the delivery indefinitely. Other gRPC backends retain their existing behavior by default.
 - Graceful worker shutdown and run-context cancellation now preserve the intake stream until accepted work and acknowledgements drain, instead of releasing their server leases early. New dispatch is rejected after intake stop; deadline cancellation and genuine lease-loss handling remain unchanged.
 - Forced coroutine unloading no longer leaks durable actions or custom status from application defers: durable operations panic with `ErrTaskBlocked` before changing state. Normal-return defers remain awaitable across replay, and orchestration loggers suppress forced-unload output.
 - Long durable timers no longer schedule another chunk when a trailing timer event is processed after the orchestration has finalized.
