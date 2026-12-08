@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"runtime/debug"
@@ -85,6 +86,7 @@ type schedulerPerRPCCredentials struct {
 	taskHub    string
 	userAgent  string
 	workerID   string
+	cookies    *schedulerCookies
 
 	metadataOnce sync.Once
 	// metadata is immutable after construction; gRPC copies it into each request.
@@ -96,15 +98,22 @@ type schedulerPerRPCCredentials struct {
 	retryAfter time.Time
 }
 
-func (c *schedulerPerRPCCredentials) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
+func (c *schedulerPerRPCCredentials) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
+	values := c.baseMetadata()
 	if c.credential != nil {
 		state, err := c.getToken(ctx)
 		if err != nil {
 			return nil, status.Errorf(codes.Unavailable, "failed to acquire DTS access token: %v", err)
 		}
-		return state.metadata, nil
+		values = state.metadata
 	}
-	return c.baseMetadata(), nil
+	if c.cookies != nil {
+		if header := c.cookies.requestHeader(ctx, uri); header != "" {
+			values = maps.Clone(values)
+			values["cookie"] = header
+		}
+	}
+	return values, nil
 }
 
 func (c *schedulerPerRPCCredentials) baseMetadata() map[string]string {
@@ -461,6 +470,10 @@ func prepareOptionsWith(options *Options, factory credentialFactory) (Options, e
 		prepared.Authentication = AuthenticationTokenCredential
 		prepared.Credential = credential
 	}
+	prepared.cookies, err = newSchedulerCookies(prepared.EndpointAddress)
+	if err != nil {
+		return Options{}, fmt.Errorf("failed to create DTS cookie jar: %w", err)
+	}
 	return prepared, nil
 }
 
@@ -480,6 +493,7 @@ func newPerRPCCredentials(
 		taskHub:    options.TaskHubName,
 		userAgent:  userAgent,
 		workerID:   workerID,
+		cookies:    options.cookies,
 	}
 }
 
@@ -506,18 +520,23 @@ func connect(
 	if endpoint.Scheme == "https" {
 		transportCredentials = credentials.NewTLS(&tls.Config{
 			MinVersion: tls.VersionTLS12,
-			ServerName: endpoint.Hostname(),
 		})
 	} else {
 		transportCredentials = insecure.NewCredentials()
 	}
 
 	dialOptions := []grpc.DialOption{
+		// gRPC derives TLS hostname verification from this authority. Setting
+		// tls.Config.ServerName instead would discard a non-default port.
+		grpc.WithAuthority(host),
 		grpc.WithTransportCredentials(transportCredentials),
 		grpc.WithPerRPCCredentials(newPerRPCCredentials(options, role, workerID)),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(options.MaxReceiveMessageSize),
 		),
+	}
+	if options.cookies != nil {
+		dialOptions = append(dialOptions, grpc.WithStatsHandler(options.cookies))
 	}
 	if options.MaxSendMessageSize > 0 {
 		dialOptions = append(dialOptions, grpc.WithDefaultCallOptions(

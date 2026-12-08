@@ -2,6 +2,9 @@ package durabletaskscheduler
 
 import (
 	"context"
+	"crypto/tls"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -21,6 +24,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -31,6 +35,298 @@ type workerCompletionObservation struct {
 	method   string
 	metadata metadata.MD
 	response *protos.ActivityResponse
+}
+
+type cookieObservation struct {
+	method string
+	peer   string
+	md     metadata.MD
+}
+
+type cookieCallCredentials struct{}
+
+func (cookieCallCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return map[string]string{"cookie": "caller-credential=present", "test-credential": "preserved"}, nil
+}
+
+func (cookieCallCredentials) RequireTransportSecurity() bool { return true }
+
+type cookieTestServer struct {
+	protos.UnimplementedTaskHubSidecarServiceServer
+	observed   chan cookieObservation
+	helloGate  chan struct{}
+	disconnect chan struct{}
+	silent     bool
+	hellos     atomic.Int32
+	attempts   atomic.Int32
+}
+
+func (s *cookieTestServer) record(ctx context.Context, method string) metadata.MD {
+	md, _ := metadata.FromIncomingContext(ctx)
+	p, _ := peer.FromContext(ctx)
+	s.observed <- cookieObservation{method: method, peer: p.Addr.String(), md: md}
+	return md
+}
+
+func (s *cookieTestServer) Hello(ctx context.Context, _ *emptypb.Empty) (*emptypb.Empty, error) {
+	md := s.record(ctx, "Hello")
+	if s.helloGate != nil {
+		select {
+		case <-s.helloGate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	n := s.hellos.Add(1)
+	header := metadata.Pairs("set-cookie", fmt.Sprintf("test-route=hello%d; Path=/; Secure", n))
+	if cookieValues(strings.Join(md.Get("cookie"), "; "))["test-client"] == "" {
+		header.Append("set-cookie", fmt.Sprintf("test-client=client%d; Path=/; Secure", n))
+	}
+	if err := grpc.SetHeader(ctx, header); err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
+func (s *cookieTestServer) GetWorkItems(_ *protos.GetWorkItemsRequest, stream protos.TaskHubSidecarService_GetWorkItemsServer) error {
+	s.record(stream.Context(), "GetWorkItems")
+	if !s.silent {
+		if err := stream.SetHeader(metadata.Pairs("set-cookie", "test-stream=received; Path=/; Secure")); err != nil {
+			return err
+		}
+		if err := stream.Send(&protos.WorkItem{
+			CompletionToken: "test-token",
+			Request: &protos.WorkItem_ActivityRequest{ActivityRequest: &protos.ActivityRequest{
+				Name: "echo", OrchestrationInstance: &protos.OrchestrationInstance{InstanceId: "test-instance"},
+			}},
+		}); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-s.disconnect:
+		return status.Error(codes.Unavailable, "test reconnect")
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	}
+}
+
+func (s *cookieTestServer) CompleteActivityTask(ctx context.Context, _ *protos.ActivityResponse) (*protos.CompleteTaskResponse, error) {
+	s.record(ctx, "CompleteActivityTask")
+	switch n := s.attempts.Add(1); n % 3 {
+	case 1:
+		if err := grpc.SendHeader(ctx, metadata.Pairs("set-cookie", fmt.Sprintf("test-route=header%d; Path=/; Secure", n))); err != nil {
+			return nil, err
+		}
+		return nil, status.Error(codes.Unavailable, "test header retry")
+	case 2:
+		if err := grpc.SetTrailer(ctx, metadata.Pairs("set-cookie", fmt.Sprintf("test-route=trailer%d; Path=/; Secure", n))); err != nil {
+			return nil, err
+		}
+		return nil, status.Error(codes.Unavailable, "test trailer retry")
+	default:
+		return &protos.CompleteTaskResponse{}, nil
+	}
+}
+
+func (s *cookieTestServer) GetInstance(ctx context.Context, _ *protos.GetInstanceRequest) (*protos.GetInstanceResponse, error) {
+	s.record(ctx, "GetInstance")
+	return &protos.GetInstanceResponse{}, nil
+}
+
+func nextCookieObservation(t *testing.T, ctx context.Context, server *cookieTestServer, method string) cookieObservation {
+	t.Helper()
+	select {
+	case observation := <-server.observed:
+		require.Equal(t, method, observation.method)
+		return observation
+	case <-ctx.Done():
+		t.Fatal("missing cookie test request")
+		return cookieObservation{}
+	}
+}
+
+func TestSchedulerCookieTransports(t *testing.T) {
+	if os.Getenv("DTS_COOKIE_TLS_TEST") != "1" {
+		command := exec.Command(os.Args[0], "-test.run=^TestSchedulerCookieTransports$", "-test.timeout=2m")
+		command.Env = append(os.Environ(), "DTS_COOKIE_TLS_TEST=1")
+		output, err := command.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
+	tlsConfig := audienceTestTLS()
+	newServer := func(t *testing.T) (*cookieTestServer, *Options, context.Context) {
+		t.Helper()
+		server := &cookieTestServer{observed: make(chan cookieObservation, 64), disconnect: make(chan struct{})}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConfig)))
+		protos.RegisterTaskHubSidecarServiceServer(grpcServer, server)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = grpcServer.Serve(listener)
+		}()
+		t.Cleanup(func() {
+			grpcServer.Stop()
+			<-done
+		})
+		options := NewOptionsWithCredential("https://"+listener.Addr().String(), "cookie-test", &recordingCredential{})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+		return server, options, ctx
+	}
+
+	t.Run("default worker retries and reconnect", func(t *testing.T) {
+		server, options, ctx := newServer(t)
+		server.helloGate = make(chan struct{})
+		registry := task.NewTaskRegistry()
+		require.NoError(t, registry.AddActivityN("echo", func(task.ActivityContext) (any, error) { return "done", nil }))
+		worker, err := NewWorker(options, registry, nil,
+			durabletaskclient.WithWorkerTransientRetryPolicy(3, time.Millisecond, time.Millisecond),
+			durabletaskclient.WithWorkerReconnectBackoff(time.Millisecond, time.Millisecond))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, worker.Shutdown(ctx)) })
+		started := make(chan error, 1)
+		go func() { started <- worker.Start(ctx) }()
+		hello := nextCookieObservation(t, ctx, server, "Hello")
+		require.Empty(t, hello.md.Get("cookie"))
+		select {
+		case err := <-started:
+			t.Fatalf("Start returned before Hello finished: %v", err)
+		case observation := <-server.observed:
+			t.Fatalf("request before Hello finished: %s", observation.method)
+		case <-time.After(20 * time.Millisecond):
+		}
+		close(server.helloGate)
+		require.NoError(t, <-started)
+		allPeers := make(map[string]bool)
+		for generation := range 2 {
+			if generation > 0 {
+				server.disconnect <- struct{}{}
+				hello = nextCookieObservation(t, ctx, server, "Hello")
+				require.Equal(t, "trailer2", cookieValues(strings.Join(hello.md.Get("cookie"), "; "))["test-route"])
+			}
+			allPeers[hello.peer] = true
+			intake := nextCookieObservation(t, ctx, server, "GetWorkItems")
+			require.Equal(t, hello.peer, intake.peer)
+			intakeCookies := cookieValues(strings.Join(intake.md.Get("cookie"), "; "))
+			require.Equal(t, fmt.Sprintf("hello%d", generation+1), intakeCookies["test-route"])
+			require.Equal(t, "client1", intakeCookies["test-client"])
+			peers := make(map[string]bool)
+			for attempt := range 3 {
+				completion := nextCookieObservation(t, ctx, server, "CompleteActivityTask")
+				require.NotEqual(t, intake.peer, completion.peer, "completion must not use intake")
+				peers[completion.peer], allPeers[completion.peer] = true, true
+				cookies := cookieValues(strings.Join(completion.md.Get("cookie"), "; "))
+				wantRoute := fmt.Sprintf("hello%d", generation+1)
+				if attempt == 1 {
+					wantRoute = fmt.Sprintf("header%d", generation*3+1)
+				} else if attempt == 2 {
+					wantRoute = fmt.Sprintf("trailer%d", generation*3+2)
+				}
+				require.Equal(t, wantRoute, cookies["test-route"])
+				require.Equal(t, "received", cookies["test-stream"])
+				require.Equal(t, "client1", cookies["test-client"])
+				require.Equal(t, []string{"Bearer token"}, completion.md.Get("authorization"))
+				require.Equal(t, intake.md.Get("workerid"), completion.md.Get("workerid"))
+			}
+			require.Len(t, peers, durabletaskclient.DefaultWorkerCompletionConnections)
+		}
+		require.Len(t, allPeers, 8, "each generation owns one intake and three completion connections")
+	})
+
+	t.Run("independent clients and authority", func(t *testing.T) {
+		server, options, ctx := newServer(t)
+		for i := range 2 {
+			c, err := NewClient(ctx, options, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			hello := nextCookieObservation(t, ctx, server, "Hello")
+			require.Empty(t, hello.md.Get("cookie"), "reusing Options must not share cookies")
+			rpc := protos.NewTaskHubSidecarServiceClient(c.connection)
+			_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{})
+			require.NoError(t, err)
+			observation := nextCookieObservation(t, ctx, server, "GetInstance")
+			require.Equal(t, fmt.Sprintf("client%d", i*2+1), cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-client"])
+			_, err = rpc.Hello(ctx, &emptypb.Empty{}, grpc.CallAuthority("127.0.0.1:1"))
+			require.NoError(t, err)
+			foreign := nextCookieObservation(t, ctx, server, "Hello")
+			require.Empty(t, foreign.md.Get("cookie"), "an alternate authority must not receive SDK cookies")
+			_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{})
+			require.NoError(t, err)
+			observation = nextCookieObservation(t, ctx, server, "GetInstance")
+			require.Equal(t, fmt.Sprintf("hello%d", i*2+1), cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-route"],
+				"an alternate authority must not overwrite SDK cookies")
+		}
+	})
+
+	t.Run("caller metadata and custom transports", func(t *testing.T) {
+		server, options, ctx := newServer(t)
+		custom, err := grpc.NewClient(strings.TrimPrefix(options.EndpointAddress, "https://"),
+			grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, custom.Close()) })
+		type redirectKey struct{}
+		options.UnaryInterceptors = []grpc.UnaryClientInterceptor{
+			func(ctx context.Context, method string, request, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				ctx = metadata.AppendToOutgoingContext(ctx, "test-interceptor", "preserved")
+				if ctx.Value(redirectKey{}) == true {
+					cc = custom
+				}
+				return invoker(ctx, method, request, reply, cc, opts...)
+			},
+		}
+		c, err := NewClient(ctx, options, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		nextCookieObservation(t, ctx, server, "Hello")
+		rpc := protos.NewTaskHubSidecarServiceClient(c.connection)
+		explicit := metadata.Pairs("cookie", "test-route=caller; caller-only=present", "test-metadata", "preserved")
+		callCtx := metadata.NewOutgoingContext(ctx, explicit)
+		_, err = rpc.GetInstance(callCtx, &protos.GetInstanceRequest{}, grpc.PerRPCCredentials(cookieCallCredentials{}))
+		require.NoError(t, err)
+		observation := nextCookieObservation(t, ctx, server, "GetInstance")
+		require.Equal(t, map[string]string{
+			"test-route": "caller", "caller-only": "present", "test-client": "client1", "caller-credential": "present",
+		}, cookieValues(strings.Join(observation.md.Get("cookie"), "; ")))
+		require.Equal(t, 1, strings.Count(strings.Join(observation.md.Get("cookie"), "; "), "test-route="),
+			"caller cookie names must not also be supplied by the jar")
+		for _, key := range []string{"test-interceptor", "test-credential", "test-metadata"} {
+			require.Equal(t, []string{"preserved"}, observation.md.Get(key))
+		}
+		require.Equal(t, []string{"Bearer token"}, observation.md.Get("authorization"))
+		require.Equal(t, []string{"test-route=caller; caller-only=present"}, explicit.Get("cookie"))
+		_, err = rpc.Hello(context.WithValue(ctx, redirectKey{}, true), &emptypb.Empty{})
+		require.NoError(t, err)
+		observation = nextCookieObservation(t, ctx, server, "Hello")
+		require.Empty(t, observation.md.Get("cookie"), "custom transports must not inherit SDK cookies")
+		_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{})
+		require.NoError(t, err)
+		observation = nextCookieObservation(t, ctx, server, "GetInstance")
+		require.Equal(t, "hello1", cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-route"],
+			"custom transport responses must not update the SDK jar")
+	})
+
+	t.Run("silent intake does not block startup", func(t *testing.T) {
+		server, options, ctx := newServer(t)
+		server.silent = true
+		c, err := NewClient(ctx, options, nil)
+		require.NoError(t, err)
+		nextCookieObservation(t, ctx, server, "Hello")
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		for i := range 2 {
+			worker, err := NewWorker(options, task.NewTaskRegistry(), nil)
+			require.NoError(t, err)
+			require.NoError(t, worker.Start(ctx))
+			t.Cleanup(func() { require.NoError(t, worker.Shutdown(ctx)) })
+			hello := nextCookieObservation(t, ctx, server, "Hello")
+			require.Empty(t, hello.md.Get("cookie"), "workers must not share cookies with clients or other workers")
+			intake := nextCookieObservation(t, ctx, server, "GetWorkItems")
+			require.Equal(t, fmt.Sprintf("hello%d", i+2), cookieValues(strings.Join(intake.md.Get("cookie"), "; "))["test-route"])
+		}
+	})
 }
 
 // Client embeds *TaskHubGrpcClient: its value method set included the listener

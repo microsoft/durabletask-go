@@ -155,6 +155,18 @@ lifecycle operations are not automatically retried: a failed acknowledgement
 can follow a successful service-side change. Worker channels do not use this
 policy, because the worker owns its own reconnect loop.
 
+Each `NewClient` and `NewWorker` owns a separate standard HTTP cookie jar.
+The worker's existing `Hello` handshake finishes before `GetWorkItems` starts,
+so cookies received during the handshake are available to intake, completion,
+abandonment, and retry requests, including on separate completion connections.
+The jar survives channel replacement but is never shared with another client or
+worker, even when they use the same `Options`. Response headers and trailers
+update the jar; domain, path, expiry, and `Secure` rules apply to the configured
+endpoint and the full RPC path. An authority override to another origin does not
+send or store SDK cookies. Caller cookie metadata takes precedence for matching
+names; other metadata and per-call credentials are left unchanged.
+Borrowed or custom channels are not given the SDK-owned jar.
+
 Incoming gRPC messages are bounded to 64 MiB by default through
 `Options.MaxReceiveMessageSize`, providing generous headroom for unary responses
 and individual stream chunks. The limit applies to each message, not the total
