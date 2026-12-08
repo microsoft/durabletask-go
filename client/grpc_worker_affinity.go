@@ -39,9 +39,11 @@ type affinityHeaderKey struct{}
 // cookie to send follow-up calls to the instance that delivered a work item.
 //
 // The value belongs to one stream generation. It is captured only from a stream
-// that runs over TLS, and the generation's transport sends it only to the
-// connection that opened the stream or to a connection with the same target. It
-// is never shared with a later stream or another endpoint. A cookie with a
+// that runs over TLS, and the generation's transport sends it only on the
+// connection that opened the stream. Completion and abandon calls use separate
+// completion transports, which the worker cannot tie to the same origin, so
+// they never carry the cookie. It is never shared with a later stream or
+// another endpoint. A cookie with a
 // Domain attribute is kept only if the domain matches the host that the TLS
 // connection was verified for. Because capture requires TLS, the Secure
 // attribute is satisfied. Cookie names and values are never logged.

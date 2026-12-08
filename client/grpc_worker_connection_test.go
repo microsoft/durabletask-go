@@ -203,9 +203,12 @@ type completionTestHarness struct {
 	completionTarget string
 	// wrapCompletions, when set, wraps every connection after the first one.
 	wrapCompletions func(grpc.ClientConnInterface) grpc.ClientConnInterface
-	mu              sync.Mutex
-	closers         []*completionTestCloser
-	stats           *completionTestStats
+	// borrowed starts a worker over caller-owned connections created up front
+	// instead of an owning connection factory.
+	borrowed bool
+	mu       sync.Mutex
+	closers  []*completionTestCloser
+	stats    *completionTestStats
 }
 
 func newCompletionTestHarness(t *testing.T, server protos.TaskHubSidecarServiceServer, options ...grpc.ServerOption) *completionTestHarness {
@@ -316,13 +319,23 @@ func startCompletionTestWorker(t *testing.T, harness *completionTestHarness, add
 	}
 	var worker *TaskHubGrpcWorker
 	var err error
-	if additional == 0 {
+	switch {
+	case additional == 0:
 		// Shared transport exists only in this private diagnostic baseline.
 		worker, err = newTaskHubGrpcWorker(func(ctx context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
 			cc, closer, err := harness.factory(ctx)
 			return protos.NewTaskHubSidecarServiceClient(cc), closer, err
 		}, registry, nil, options...)
-	} else {
+	case harness.borrowed:
+		var connections []grpc.ClientConnInterface
+		for i := 0; i <= additional; i++ {
+			cc, _, factoryErr := harness.factory(context.Background())
+			require.NoError(t, factoryErr)
+			connections = append(connections, cc)
+		}
+		options = append(options, WithWorkerCompletionTransports(connections[1:]...))
+		worker, err = NewTaskHubGrpcWorker(connections[0], registry, nil, options...)
+	default:
 		if additional != DefaultWorkerCompletionConnections {
 			options = append(options, WithWorkerCompletionConnections(additional))
 		}

@@ -89,6 +89,9 @@ type affinityTestServer struct {
 	*completionTestServer
 	streamCookies [][]string
 	opened        atomic.Int32
+	// holdHistory, when set, keeps the history stream of the "old" instance open
+	// until it is closed, so that its work stays in flight.
+	holdHistory chan struct{}
 }
 
 func newAffinityTestServer(streamCookies ...[]string) *affinityTestServer {
@@ -103,6 +106,22 @@ func (s *affinityTestServer) GetWorkItems(request *protos.GetWorkItemsRequest, s
 		}
 	}
 	return s.completionTestServer.GetWorkItems(request, stream)
+}
+
+func (s *affinityTestServer) StreamInstanceHistory(request *protos.StreamInstanceHistoryRequest, stream protos.TaskHubSidecarService_StreamInstanceHistoryServer) error {
+	s.calls <- completionTestCall{
+		method:    protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName,
+		transport: completionTransportID(stream.Context()),
+		token:     request.InstanceId,
+		cookies:   incomingCookies(stream.Context()),
+	}
+	if s.holdHistory != nil && request.InstanceId == "old" {
+		select {
+		case <-s.holdHistory:
+		case <-stream.Context().Done():
+		}
+	}
+	return nil
 }
 
 func (s *affinityTestServer) CompleteOrchestratorTask(ctx context.Context, request *protos.OrchestratorResponse) (*protos.CompleteTaskResponse, error) {
@@ -138,19 +157,29 @@ func awaitAffinityCalls(t *testing.T, server *affinityTestServer, n int) []compl
 	return calls
 }
 
-func requireCalls(t *testing.T, calls []completionTestCall, methods []string, cookies []string) {
+// requireIntakeOnlyCookies checks that the history stream, which uses the
+// connection that opened the work item stream, carries want, and that every
+// completion and abandon call carries no cookie.
+func requireIntakeOnlyCookies(t *testing.T, calls []completionTestCall, want []string) {
 	t.Helper()
-	require.Len(t, calls, len(methods))
-	for i, call := range calls {
-		require.Equal(t, methods[i], call.method)
-		require.Equal(t, cookies, call.cookies, "call %d (%s)", i, call.method)
+	history := 0
+	for _, call := range calls {
+		if call.method == protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName {
+			history++
+			require.Equal(t, want, call.cookies, call.method)
+			continue
+		}
+		require.Empty(t, call.cookies, "call %s", call.method)
 	}
+	require.Positive(t, history, "no call used the intake connection")
 }
 
 // The service sets cookies in the initial stream headers. Startup does not wait
 // for them: the test server only sends headers together with the first work
-// item, which is after Start returns.
-func TestWorkerAffinityCookiesAccompanyEveryRPCForStreamWork(t *testing.T) {
+// item, which is after Start returns. The history stream goes over the
+// connection that opened the work item stream and carries them. Completion,
+// retry and abandon calls go over separate completion transports and do not.
+func TestWorkerAffinityCookiesAreSentOnlyOnTheIntakeConnection(t *testing.T) {
 	var attempts sync.Map
 	server := newAffinityTestServer([]string{
 		"test-affinity=abc123; Path=/; HttpOnly; Secure; SameSite=None",
@@ -173,29 +202,22 @@ func TestWorkerAffinityCookiesAccompanyEveryRPCForStreamWork(t *testing.T) {
 	harness := newAffinityTLSHarness(t, server)
 	startCompletionTestWorker(t, harness, 3, 1000)
 	stream := awaitCompletionTest(t, server.streams)
-	want := []string{"test-affinity=abc123; test-region=east"}
 
 	stream.commands <- completionTestActivity("completed")
-	requireCalls(t, awaitAffinityCalls(t, server, 1),
-		[]string{protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName}, want)
-
 	stream.commands <- affinityTestOrchestration("orchestrated")
-	requireCalls(t, awaitAffinityCalls(t, server, 2), []string{
-		protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName,
-		protos.TaskHubSidecarService_CompleteOrchestratorTask_FullMethodName,
-	}, want)
-
 	stream.commands <- completionTestActivity("retried")
-	requireCalls(t, awaitAffinityCalls(t, server, 2), []string{
-		protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName,
-		protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName,
-	}, want)
-
 	stream.commands <- completionTestActivity("abandoned")
-	requireCalls(t, awaitAffinityCalls(t, server, 2), []string{
-		protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName,
-		protos.TaskHubSidecarService_AbandonTaskActivityWorkItem_FullMethodName,
-	}, want)
+	// completed (1), orchestrated (2: history, completion), retried (2), abandoned (2)
+	calls := awaitAffinityCalls(t, server, 7)
+	requireIntakeOnlyCookies(t, calls, []string{"test-affinity=abc123; test-region=east"})
+	methods := map[string]int{}
+	for _, call := range calls {
+		methods[call.method]++
+	}
+	require.Equal(t, 1, methods[protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName])
+	require.Equal(t, 1, methods[protos.TaskHubSidecarService_CompleteOrchestratorTask_FullMethodName])
+	require.Equal(t, 4, methods[protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName])
+	require.Equal(t, 1, methods[protos.TaskHubSidecarService_AbandonTaskActivityWorkItem_FullMethodName])
 }
 
 func TestWorkerAffinityWithoutApplicableCookiesSendsNoCookie(t *testing.T) {
@@ -222,8 +244,8 @@ func TestWorkerAffinityWithoutApplicableCookiesSendsNoCookie(t *testing.T) {
 	}
 }
 
-// Work from an earlier stream keeps using that stream's cookie after a newer
-// stream connects, and the newer stream's work never inherits it.
+// Work from an earlier stream that is still in flight keeps that stream's
+// cookie, and the newer stream's work never inherits it.
 func TestWorkerAffinityCookiesStayWithTheirStreamGeneration(t *testing.T) {
 	for name, tc := range map[string]struct {
 		second []string
@@ -233,46 +255,37 @@ func TestWorkerAffinityCookiesStayWithTheirStreamGeneration(t *testing.T) {
 		"newer stream sets no cookie":      {nil, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			release := make(chan struct{})
-			var oldAttempts atomic.Int32
 			server := newAffinityTestServer([]string{"test-affinity=first"}, tc.second)
-			server.complete = func(ctx context.Context, request *protos.ActivityResponse) error {
-				if request.CompletionToken != "old" {
-					return nil
+			server.holdHistory = make(chan struct{})
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					close(server.holdHistory)
 				}
-				if oldAttempts.Add(1) == 1 {
-					select {
-					case <-release:
-						return status.Error(codes.Unavailable, "test transient failure")
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				}
-				return status.Error(codes.InvalidArgument, "test rejected completion")
 			}
+			t.Cleanup(release)
 			harness := newAffinityTLSHarness(t, server)
 			startCompletionTestWorker(t, harness, 3, 1000)
 			first := awaitCompletionTest(t, server.streams)
 
-			first.commands <- completionTestActivity("old")
+			first.commands <- affinityTestOrchestration("old")
 			oldCall := awaitCompletionTest(t, server.calls)
+			require.Equal(t, protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName, oldCall.method)
 			require.Equal(t, []string{"test-affinity=first"}, oldCall.cookies)
 
+			// The old work item is still in flight when the second stream starts.
 			first.commands <- fakeWorkItemResult{err: status.Error(codes.Unavailable, "reconnect")}
 			second := awaitCompletionTest(t, server.streams)
-			second.commands <- completionTestActivity("new")
+			second.commands <- affinityTestOrchestration("new")
 			newCall := awaitCompletionTest(t, server.calls)
+			require.Equal(t, protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName, newCall.method)
 			require.Equal(t, "new", newCall.token)
 			require.Equal(t, tc.want, newCall.cookies)
 
-			close(release)
-			retry := awaitCompletionTest(t, server.calls)
-			require.Equal(t, protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName, retry.method)
-			abandon := awaitCompletionTest(t, server.calls)
-			require.Equal(t, protos.TaskHubSidecarService_AbandonTaskActivityWorkItem_FullMethodName, abandon.method)
-			for _, call := range []completionTestCall{retry, abandon} {
-				require.Equal(t, "old", call.token)
-				require.Equal(t, []string{"test-affinity=first"}, call.cookies, call.method)
+			release()
+			for _, call := range awaitAffinityCalls(t, server, 2) {
+				require.Empty(t, call.cookies, call.method)
 			}
 		})
 	}
@@ -356,10 +369,9 @@ func TestWorkerAffinityHonorsCookieDomain(t *testing.T) {
 	startCompletionTestWorker(t, harness, 3, 1000)
 	stream := awaitCompletionTest(t, server.streams)
 
-	stream.commands <- completionTestActivity("activity")
-	for _, call := range awaitAffinityCalls(t, server, 1) {
-		require.Equal(t, []string{"test-host-only=1; test-same-domain=2; test-leading-dot=3"}, call.cookies, call.method)
-	}
+	stream.commands <- affinityTestOrchestration("orchestration")
+	requireIntakeOnlyCookies(t, awaitAffinityCalls(t, server, 2),
+		[]string{"test-host-only=1; test-same-domain=2; test-leading-dot=3"})
 }
 
 func TestWorkerAffinityUsesTheVerifiedServerName(t *testing.T) {
@@ -404,8 +416,16 @@ func TestWorkerAffinityIsNotSentOverPlaintext(t *testing.T) {
 	}
 }
 
-func TestWorkerAffinityIsNotSentToOtherEndpoints(t *testing.T) {
+// Target equality does not show that a completion transport reaches the same
+// origin, for example when a caller supplies connections with other credentials
+// or through a proxy. Completion transports never get the cookie, whether the
+// caller borrowed them or a connection factory returned them.
+func TestWorkerAffinityIsNotSentOnCompletionTransports(t *testing.T) {
 	for name, configure := range map[string]func(*completionTestHarness){
+		"factory connection to the same target": func(*completionTestHarness) {},
+		"borrowed connection to the same target": func(h *completionTestHarness) {
+			h.borrowed = true
+		},
 		"different target": func(h *completionTestHarness) { h.completionTarget = "passthrough:///other-endpoint" },
 		"wrapped transport": func(h *completionTestHarness) {
 			h.wrapCompletions = func(cc grpc.ClientConnInterface) grpc.ClientConnInterface { return &wrappedConn{cc} }
@@ -420,17 +440,13 @@ func TestWorkerAffinityIsNotSentToOtherEndpoints(t *testing.T) {
 
 			stream.commands <- completionTestActivity("activity")
 			stream.commands <- affinityTestOrchestration("orchestration")
-			sawIntakeCall := false
-			for _, call := range awaitAffinityCalls(t, server, 3) {
-				if call.method == protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName {
-					// The history stream uses the intake connection that set the cookie.
-					sawIntakeCall = true
-					require.Equal(t, []string{"test-affinity=abc123"}, call.cookies, call.method)
-					continue
+			calls := awaitAffinityCalls(t, server, 3)
+			requireIntakeOnlyCookies(t, calls, []string{"test-affinity=abc123"})
+			for _, call := range calls {
+				if call.method != protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName {
+					require.NotZero(t, call.transport, "completion calls use a separate transport")
 				}
-				require.Empty(t, call.cookies, call.method)
 			}
-			require.True(t, sawIntakeCall)
 		})
 	}
 }

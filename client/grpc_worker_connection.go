@@ -144,31 +144,18 @@ func (c *workerCompletionTransport) Invoke(
 	args, reply any,
 	opts ...grpc.CallOption,
 ) error {
-	connection := c.intake
-	sendAffinity := true
 	if isWorkerCompletionMethod(method) {
 		index := (c.next.Add(1) - 1) % uint64(len(c.completions))
-		connection = c.completions[index]
-		sendAffinity = c.sameEndpointAsIntake(connection)
+		// Completion transports are separate connections whose origin the
+		// worker cannot establish, so they never receive routing cookies.
+		return c.completions[index].Invoke(ctx, method, args, reply, opts...)
 	}
-	if sendAffinity {
-		ctx = withAffinityMetadata(ctx)
-	}
-	return connection.Invoke(ctx, method, args, reply, opts...)
-}
-
-// sameEndpointAsIntake reports whether connection is verifiably a connection to
-// the target of the intake. Only worker-owned gRPC client connections can be
-// verified; any other transport is treated as a different endpoint.
-func (c *workerCompletionTransport) sameEndpointAsIntake(connection grpc.ClientConnInterface) bool {
-	intake, ok := c.intake.(*grpc.ClientConn)
-	other, otherOK := connection.(*grpc.ClientConn)
-	return ok && otherOK && (intake == other || intake.CanonicalTarget() == other.CanonicalTarget())
+	return c.intake.Invoke(withAffinityMetadata(ctx), method, args, reply, opts...)
 }
 
 // withAffinityMetadata turns the routing cookies that workerAffinity.outgoing
-// put on ctx into a Cookie header. Call it only for a connection that reaches
-// the endpoint that set them.
+// put on ctx into a Cookie header. Call it only for the intake connection: it
+// is the one connection known to have received those cookies.
 func withAffinityMetadata(ctx context.Context) context.Context {
 	if header, ok := ctx.Value(affinityHeaderKey{}).(string); ok && header != "" {
 		return metadata.AppendToOutgoingContext(ctx, "cookie", header)
