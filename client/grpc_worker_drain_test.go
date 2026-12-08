@@ -121,6 +121,40 @@ func TestWorkerSettlementRecoveryBackoff(t *testing.T) {
 	})
 }
 
+func TestWorkerSettlementSuccessDuringDrainResetsOnlyNextReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		waits := &recordedWaits{}
+		w, opened := settlementWorker(t, WithWorkerReconnectOnUnconfirmedAbandonment(true),
+			WithMaxConcurrentActivityWorkItems(2), withRecordedWaits(waits))
+		hold := make(chan struct{})
+		release := sync.OnceFunc(func() { close(hold) })
+		defer release()
+		w.executor = &recordingExecutor{executeActivity: func(_ context.Context, id api.InstanceID, _ *protos.HistoryEvent) (*protos.HistoryEvent, error) {
+			if id == "settles-during-drain" {
+				<-hold
+			}
+			return nil, nil
+		}}
+		require.NoError(t, w.Start(context.Background()))
+		for i := range 3 {
+			c := awaitCompletionTest(t, opened)
+			if i == 1 {
+				c.stream.results <- completionTestActivity("settles-during-drain")
+				synctest.Wait()
+			}
+			c.stream.results <- completionTestActivity("cannot-abandon")
+			synctest.Wait()
+			if i == 1 {
+				require.Empty(t, opened)
+				c.activityCompletionErr = nil
+				release()
+				synctest.Wait()
+			}
+		}
+		require.Equal(t, []time.Duration{time.Millisecond, 2 * time.Millisecond, time.Millisecond}, waits.snapshot())
+	})
+}
+
 type settlementTestRecv func() (*protos.WorkItem, error)
 
 func (recv settlementTestRecv) Recv() (*protos.WorkItem, error) { return recv() }
@@ -234,14 +268,14 @@ func TestWorkerHeartbeatBeforeBufferedDeliveryKeepsItsDisconnectCause(t *testing
 	})
 }
 
-func TestWorkerDoesNotRecoverOnLostOwnershipOrWithoutOptIn(t *testing.T) {
+func TestWorkerDoesNotRecoverWithoutOptIn(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		opts        []TaskHubGrpcWorkerOption
 		abandonCode codes.Code
 	}{
 		{name: "generic worker default", abandonCode: codes.Unavailable},
-		{name: "abandonment NotFound", opts: []TaskHubGrpcWorkerOption{WithWorkerReconnectOnUnconfirmedAbandonment(true)}, abandonCode: codes.NotFound},
+		{name: "opted out abandonment NotFound", opts: []TaskHubGrpcWorkerOption{WithWorkerReconnectOnUnconfirmedAbandonment(false)}, abandonCode: codes.NotFound},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

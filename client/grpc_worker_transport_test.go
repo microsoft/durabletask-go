@@ -206,7 +206,7 @@ func TestWorkerDoesNotRetryExpiredWorkItemLease(t *testing.T) {
 	require.ErrorContains(t, err, "non-retryable")
 	require.EqualValues(t, 1, attempts.Load())
 	require.Empty(t, waits.snapshot())
-	require.True(t, isWorkItemGone(err))
+	require.True(t, worker.assumeWorkItemGone(err))
 }
 
 // replayStream delivers a fixed number of health pings and then reports the
