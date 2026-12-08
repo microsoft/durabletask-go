@@ -51,7 +51,7 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 			select {
 			case <-connection.recoveryDrained:
 			case <-run.intakeCtx.Done():
-			case <-time.After(settlementDrainTimeout):
+			case <-time.After(time.Until(connection.recoveryDeadline)):
 				if run.intakeCtx.Err() == nil {
 					w.logger.Warn("settlement drain timed out; outstanding work may be redelivered")
 					connection.cancelStream()
@@ -122,14 +122,20 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 
 func (w *TaskHubGrpcWorker) receiveWorkItem(run *grpcWorkerRun, connection *grpcWorkerConnection) (*protos.WorkItem, error) {
 	cancelOnSilence := func() {
-		// No new work is expected during a graceful drain. Keep leases alive
-		// until pending acknowledgements finish rather than timing intake out.
-		if run.intakeCtx.Err() == nil && !connection.recovering() {
-			connection.cancelStream()
-		}
+		connection.expireSilence(run.intakeCtx)
 	}
 	workItem, err := recvBeforeSilenceTimeout(connection.stream.Recv, cancelOnSilence, w.options.silentDisconnectTimeout)
 	if err != nil {
+		// A buffered delivery may have won the previous Recv even though its
+		// timer canceled the stream. Preserve that cause on the next Recv.
+		if isStreamCancellation(err) {
+			connection.pendingMu.Lock()
+			expired := connection.silenceExpired
+			connection.pendingMu.Unlock()
+			if expired {
+				return nil, errSilentDisconnect
+			}
+		}
 		return nil, err
 	}
 	if workItem == nil {
