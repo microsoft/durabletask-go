@@ -33,8 +33,9 @@ type TaskHubGrpcClient struct {
 	converter      api.DataConverter
 	tracer         *dttrace.ClientTracer
 
-	listenerMu sync.Mutex
-	listener   *TaskHubGrpcWorker
+	listenerMu               sync.Mutex
+	listener                 *TaskHubGrpcWorker
+	listenerRecoverUnsettled bool
 }
 
 func newInfiniteRetries() *backoff.ExponentialBackOff {

@@ -271,9 +271,32 @@ processing and retirement after a timed-out shutdown. Factories and application
 handlers must cooperate with cancellation, and ownership closers must return
 promptly.
 
-Reconnect and RPC retry delays are deterministic and always stay within
-`[baseDelay, maxDelay]`. A stream that delivers at least one message before it
-ends is treated as a drain and restarts the schedule at the base delay; a stream
+DTS workers (including `Client.StartWorkItemListener`) reconnect if they cannot
+confirm abandonment, even if health pings keep arriving. They stop dispatching
+from the affected stream and give other accepted work up to 30 seconds from
+the first recovery request to settle. A later heartbeat timeout cannot cut
+that drain short; if the heartbeat timeout already canceled the stream, a
+later settlement failure does not start a drain. Disconnect releases
+outstanding leases for redelivery without canceling handlers. A long-running
+activity may overlap its retry, but both count against the same worker-wide
+activity limit, even when they belong to different stream generations.
+Successful abandonment and `NotFound` (ownership already lost) do not trigger
+recovery. Generic gRPC workers can opt in with
+`client.WithWorkerReconnectOnUnconfirmedAbandonment(true)` only if their backend
+releases deliveries on disconnect and rejects stale completion tokens.
+
+Workers can be upgraded or rolled back independently: recovery changes neither
+the wire protocol nor orchestration history. A worker only releases leases on
+its own stream; another worker of either version can receive the redelivery.
+An older worker can still hold an unsettled delivery until its stream ends.
+During a rolling restart, graceful shutdown takes precedence over the 30-second
+recovery timer. Activities with external side effects should be idempotent.
+
+Reconnect and RPC retry delays stay within `[baseDelay, maxDelay]`. Repeated
+settlement reconnects back off until a completion or abandonment succeeds;
+health pings alone do not reset that backoff. For other disconnects, a stream
+that delivers at least one message before it ends restarts the schedule at the
+base delay; a stream
 that stays silent past `WithWorkerSilentDisconnectTimeout` before its first
 message is treated as poisoned and keeps escalating.
 

@@ -24,6 +24,15 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
+type workItemSettlement int
+
+const (
+	workItemUnsettled workItemSettlement = iota
+	workItemCompleted
+	workItemAbandoned
+	workItemOwnershipLost
+)
+
 func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *grpcWorkerConnection) (bool, error) {
 	stopWatcher, watcherDone := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -31,7 +40,27 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 		select {
 		case <-run.intakeCtx.Done():
 			connection.stopIntake()
+			return
+		case <-connection.recoveryRequested:
 		case <-stopWatcher:
+		}
+		// The reader can notice the recovery request and exit before this
+		// watcher runs. In either case keep the leases until the bounded drain.
+		if connection.recovering() {
+			w.logger.Warn("unconfirmed work item abandonment; draining the gRPC stream before reconnecting")
+			select {
+			case <-connection.recoveryDrained:
+			case <-run.intakeCtx.Done():
+			case <-time.After(time.Until(connection.recoveryDeadline)):
+				if run.intakeCtx.Err() == nil {
+					w.logger.Warn("settlement drain timed out; outstanding work may be redelivered")
+					connection.cancelStream()
+					return
+				}
+			}
+			// Graceful shutdown takes precedence over reconnect. Keep leases
+			// until the remaining handlers finish or shutdown cancels processing.
+			connection.stopIntake()
 		}
 	}()
 	defer func() {
@@ -47,8 +76,14 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 		if err := run.intakeCtx.Err(); err != nil {
 			return observedMessage, err
 		}
+		if connection.recovering() {
+			return observedMessage, errSettlementRecovery
+		}
 		workItem, err := w.receiveWorkItem(run, connection)
 		if err != nil {
+			if connection.recovering() && (isStreamCancellation(err) || errors.Is(err, errSilentDisconnect)) {
+				return observedMessage, errSettlementRecovery
+			}
 			return observedMessage, err
 		}
 		observedMessage = true
@@ -66,15 +101,15 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 				return observedMessage, err
 			}
 		case *protos.WorkItem_EntityRequest:
-			if err := w.dispatchEntity(run, connection, workItem.GetCompletionToken(), func(ctx context.Context) {
+			if err := w.dispatchEntity(run, connection, workItem.GetCompletionToken(), func(ctx context.Context) workItemSettlement {
 				w.logger.Error("legacy entity work items are not supported; the scheduler must send EntityRequestV2")
-				w.abandonEntity(ctx, connection.client, workItem.GetCompletionToken())
+				return w.abandonEntity(ctx, connection.client, workItem.GetCompletionToken())
 			}); err != nil {
 				return observedMessage, err
 			}
 		case *protos.WorkItem_EntityRequestV2:
-			if err := w.dispatchEntity(run, connection, workItem.GetCompletionToken(), func(ctx context.Context) {
-				w.processEntityV2(ctx, connection.client, workItem.GetCompletionToken(), request.EntityRequestV2)
+			if err := w.dispatchEntity(run, connection, workItem.GetCompletionToken(), func(ctx context.Context) workItemSettlement {
+				return w.processEntityV2(ctx, connection.client, workItem.GetCompletionToken(), request.EntityRequestV2)
 			}); err != nil {
 				return observedMessage, err
 			}
@@ -87,23 +122,29 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 
 func (w *TaskHubGrpcWorker) receiveWorkItem(run *grpcWorkerRun, connection *grpcWorkerConnection) (*protos.WorkItem, error) {
 	cancelOnSilence := func() {
-		// No new work is expected during a graceful drain. Keep leases alive
-		// until pending acknowledgements finish rather than timing intake out.
-		if run.intakeCtx.Err() == nil {
-			connection.cancelStream()
-		}
+		connection.expireSilence(run.intakeCtx)
 	}
 	workItem, err := recvBeforeSilenceTimeout(connection.stream.Recv, cancelOnSilence, w.options.silentDisconnectTimeout)
 	if err != nil {
+		// A buffered delivery may have won the previous Recv even though its
+		// timer canceled the stream. Preserve that cause on the next Recv.
+		if isStreamCancellation(err) {
+			connection.pendingMu.Lock()
+			expired := connection.silenceExpired
+			connection.pendingMu.Unlock()
+			if expired {
+				return nil, errSilentDisconnect
+			}
+		}
 		return nil, err
 	}
 	if workItem == nil {
 		return nil, status.Error(codes.Internal, "received a nil work item")
 	}
 	if !connection.registerWorkItem(run) {
-		// Cancellation won the receipt boundary; closing intake already
-		// releases this unregistered delivery's lease on the server.
-		w.logger.Debug("work item delivery raced closed intake; its lease was released with the stream")
+		// Do not dispatch or abandon an unregistered delivery: disconnect
+		// releases its lease along with any other unsettled deliveries.
+		w.logger.Debug("work item delivery raced closed intake; disconnect releases its lease")
 		return nil, status.Error(codes.Canceled, "worker intake closed before work item registration")
 	}
 	return workItem, nil
@@ -157,7 +198,9 @@ func (w *TaskHubGrpcWorker) dispatchOrchestration(
 ) error {
 	return w.dispatch(run, connection, run.orchestrationSlots,
 		func(ctx context.Context) { w.abandonOrchestration(ctx, connection.client, completionToken) },
-		func(ctx context.Context) { w.processOrchestration(ctx, connection.client, completionToken, request) },
+		func(ctx context.Context) workItemSettlement {
+			return w.processOrchestration(ctx, connection.client, completionToken, request)
+		},
 	)
 }
 
@@ -169,7 +212,9 @@ func (w *TaskHubGrpcWorker) dispatchActivity(
 ) error {
 	return w.dispatch(run, connection, run.activitySlots,
 		func(ctx context.Context) { w.abandonActivity(ctx, connection.client, completionToken) },
-		func(ctx context.Context) { w.processActivity(ctx, connection.client, completionToken, request) },
+		func(ctx context.Context) workItemSettlement {
+			return w.processActivity(ctx, connection.client, completionToken, request)
+		},
 	)
 }
 
@@ -177,7 +222,7 @@ func (w *TaskHubGrpcWorker) dispatchEntity(
 	run *grpcWorkerRun,
 	connection *grpcWorkerConnection,
 	completionToken string,
-	process func(context.Context),
+	process func(context.Context) workItemSettlement,
 ) error {
 	return w.dispatch(
 		run,
@@ -197,14 +242,23 @@ func (w *TaskHubGrpcWorker) dispatch(
 	connection *grpcWorkerConnection,
 	slots chan struct{},
 	abandon func(context.Context),
-	process func(context.Context),
+	process func(context.Context) workItemSettlement,
 ) error {
 	select {
 	case slots <- struct{}{}:
-	case <-run.intakeCtx.Done():
-		defer connection.finishWorkItem(run)
-		abandon(run.processingCtx)
-		return run.intakeCtx.Err()
+	default:
+		// Only register a waiter on the stop channels if admission blocks.
+		// The checks below also cover cancellation racing a free slot.
+		select {
+		case slots <- struct{}{}:
+		case <-connection.recoveryRequested:
+			connection.finishWorkItem(run)
+			return errSettlementRecovery
+		case <-run.intakeCtx.Done():
+			defer connection.finishWorkItem(run)
+			abandon(run.processingCtx)
+			return run.intakeCtx.Err()
+		}
 	}
 
 	if err := run.intakeCtx.Err(); err != nil {
@@ -213,12 +267,17 @@ func (w *TaskHubGrpcWorker) dispatch(
 		abandon(run.processingCtx)
 		return err
 	}
+	if connection.recovering() {
+		<-slots
+		connection.finishWorkItem(run)
+		return errSettlementRecovery
+	}
 	go func() {
 		defer func() {
 			<-slots
 			connection.finishWorkItem(run)
 		}()
-		process(run.processingCtx)
+		connection.recordSettlement(process(run.processingCtx))
 	}()
 	return nil
 }
@@ -228,7 +287,7 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	client protos.TaskHubSidecarServiceClient,
 	completionToken string,
 	request *protos.OrchestratorRequest,
-) {
+) workItemSettlement {
 	pastEvents := request.PastEvents
 	if request.RequiresHistoryStreaming {
 		history, err := w.streamHistory(ctx, client, request)
@@ -237,8 +296,7 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 			if errors.Is(err, ErrStreamedHistoryLimitExceeded) {
 				_ = w.wait(ctx, w.options.transientRetryMaxDelay)
 			}
-			w.abandonOrchestration(ctx, client, completionToken)
-			return
+			return w.abandonOrchestration(ctx, client, completionToken)
 		}
 		pastEvents = history
 	}
@@ -248,16 +306,14 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	}
 	if err := largepayload.TransformOrchestratorRequest(ctx, w.options.largePayloads, payloadRequest); err != nil {
 		w.logger.Errorf("%s: failed to hydrate orchestration work item payloads: %v", request.InstanceId, err)
-		w.abandonOrchestration(ctx, client, completionToken)
-		return
+		return w.abandonOrchestration(ctx, client, completionToken)
 	}
 	if w.options.workItemFilters != nil {
 		name, version, ok := orchestrationWorkItemIdentity(pastEvents, request.NewEvents)
 		if ok && !matchesWorkItemFilters(w.options.workItemFilters, true, name, version) {
 			w.logger.Warnf("%s: orchestration work item does not match configured filters; abandoning it", request.InstanceId)
 			_ = w.wait(ctx, w.options.reconnectBaseDelay)
-			w.abandonOrchestration(ctx, client, completionToken)
-			return
+			return w.abandonOrchestration(ctx, client, completionToken)
 		}
 	}
 
@@ -283,13 +339,11 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	if errors.As(err, &delayed) {
 		w.logger.Warnf("%s: orchestration work item rejected; abandoning it: %v", request.InstanceId, err)
 		_ = w.wait(ctx, delayed.WorkItemAbandonDelay())
-		w.abandonOrchestration(ctx, client, completionToken)
-		return
+		return w.abandonOrchestration(ctx, client, completionToken)
 	}
 	if err != nil && ctx.Err() != nil {
 		w.logger.Warnf("%s: orchestration execution canceled; abandoning work item", request.InstanceId)
-		w.abandonOrchestration(ctx, client, completionToken)
-		return
+		return w.abandonOrchestration(ctx, client, completionToken)
 	}
 
 	response := &protos.OrchestratorResponse{
@@ -340,8 +394,7 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	}
 	if err := largepayload.TransformOrchestratorResponse(ctx, w.options.largePayloads, response); err != nil {
 		w.logger.Errorf("%s: failed to externalize orchestration response payloads: %v", request.InstanceId, err)
-		w.abandonOrchestration(ctx, client, completionToken)
-		return
+		return w.abandonOrchestration(ctx, client, completionToken)
 	}
 
 	response = failOversizedOrchestratorResponse(response, w.options.maxOrchestratorCompletionBytes)
@@ -352,15 +405,15 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	if err != nil {
 		if isWorkItemGone(err) {
 			w.logger.Warnf("%s: orchestration work item was no longer available before completion", request.InstanceId)
-			return
+			return workItemOwnershipLost
 		}
 		w.logger.Errorf("%s: failed to complete orchestration work item: %v", request.InstanceId, err)
-		w.abandonOrchestration(ctx, client, completionToken)
-		return
+		return w.abandonOrchestration(ctx, client, completionToken)
 	}
 	// Spans describe the response the backend accepted, after any worker-side
 	// rewrite such as the oversized-response failure.
 	orchestrationTrace.Emit(response)
+	return workItemCompleted
 }
 
 // failOversizedOrchestratorResponse converts a response that modern DTS cannot
@@ -514,11 +567,10 @@ func (w *TaskHubGrpcWorker) processActivity(
 	client protos.TaskHubSidecarServiceClient,
 	completionToken string,
 	request *protos.ActivityRequest,
-) {
+) workItemSettlement {
 	if request.OrchestrationInstance == nil {
 		w.logger.Error("received activity work item without an orchestration instance; abandoning it")
-		w.abandonActivity(ctx, client, completionToken)
-		return
+		return w.abandonActivity(ctx, client, completionToken)
 	}
 	if err := largepayload.TransformActivityRequest(ctx, w.options.largePayloads, request); err != nil {
 		w.logger.Errorf(
@@ -528,8 +580,7 @@ func (w *TaskHubGrpcWorker) processActivity(
 			request.TaskId,
 			err,
 		)
-		w.abandonActivity(ctx, client, completionToken)
-		return
+		return w.abandonActivity(ctx, client, completionToken)
 	}
 	if !matchesWorkItemFilters(w.options.workItemFilters, false, request.Name, request.Version.GetValue()) {
 		w.logger.Warnf(
@@ -539,8 +590,7 @@ func (w *TaskHubGrpcWorker) processActivity(
 			request.TaskId,
 		)
 		_ = w.wait(ctx, w.options.reconnectBaseDelay)
-		w.abandonActivity(ctx, client, completionToken)
-		return
+		return w.abandonActivity(ctx, client, completionToken)
 	}
 
 	event := helpers.NewTaskScheduledEvent(
@@ -577,14 +627,12 @@ func (w *TaskHubGrpcWorker) processActivity(
 			err,
 		)
 		_ = w.wait(ctx, delayed.WorkItemAbandonDelay())
-		w.abandonActivity(ctx, client, completionToken)
-		return
+		return w.abandonActivity(ctx, client, completionToken)
 	}
 
 	if err != nil && ctx.Err() != nil {
 		w.logger.Warnf("%s/%s#%d: activity execution canceled; abandoning work item", request.OrchestrationInstance.InstanceId, request.Name, request.TaskId)
-		w.abandonActivity(ctx, client, completionToken)
-		return
+		return w.abandonActivity(ctx, client, completionToken)
 	}
 
 	response := &protos.ActivityResponse{
@@ -612,8 +660,7 @@ func (w *TaskHubGrpcWorker) processActivity(
 			request.TaskId,
 			err,
 		)
-		w.abandonActivity(ctx, client, completionToken)
-		return
+		return w.abandonActivity(ctx, client, completionToken)
 	}
 
 	err = w.executeRPCWithRetry(ctx, "complete activity task", func(callCtx context.Context) error {
@@ -628,11 +675,12 @@ func (w *TaskHubGrpcWorker) processActivity(
 				request.Name,
 				request.TaskId,
 			)
-			return
+			return workItemOwnershipLost
 		}
 		w.logger.Errorf("%s/%s#%d: failed to complete activity work item: %v", request.OrchestrationInstance.InstanceId, request.Name, request.TaskId, err)
-		w.abandonActivity(ctx, client, completionToken)
+		return w.abandonActivity(ctx, client, completionToken)
 	}
+	return workItemCompleted
 }
 
 func (w *TaskHubGrpcWorker) processEntityV2(
@@ -640,23 +688,20 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 	client protos.TaskHubSidecarServiceClient,
 	completionToken string,
 	request *protos.EntityRequest,
-) {
+) workItemSettlement {
 	batch, operationInfos, err := entityBatchFromRequestV2(request)
 	if err != nil {
 		w.logger.Errorf("invalid V2 entity work item: %v", err)
-		w.abandonEntity(ctx, client, completionToken)
-		return
+		return w.abandonEntity(ctx, client, completionToken)
 	}
 	entityID, parseErr := api.EntityIDFromString(batch.GetInstanceId())
 	if parseErr != nil {
 		w.logger.Errorf("%s: invalid entity instance ID: %v", batch.GetInstanceId(), parseErr)
-		w.abandonEntity(ctx, client, completionToken)
-		return
+		return w.abandonEntity(ctx, client, completionToken)
 	}
 	if !matchesEntityWorkItemFilters(w.options.workItemFilters, entityID.Name) {
 		w.logger.Warnf("%s: entity work item does not match configured filters; abandoning it", request.GetInstanceId())
-		w.abandonEntity(ctx, client, completionToken)
-		return
+		return w.abandonEntity(ctx, client, completionToken)
 	}
 	var batchTrace *dttrace.EntityBatch
 	if w.options.tracer != nil {
@@ -665,21 +710,20 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 	if err := largepayload.TransformEntityBatchRequest(ctx, w.options.largePayloads, batch); err != nil {
 		w.logger.Errorf("%s: failed to hydrate entity batch payloads: %v", request.GetInstanceId(), err)
 		if entityProcessingCanceled(ctx, err) {
-			w.abandonEntity(ctx, client, completionToken)
-			return
+			return w.abandonEntity(ctx, client, completionToken)
 		}
 		failedAt := time.Now()
 		result := newEntityBatchFailure(completionToken, err)
-		if w.completeEntityBatchResult(ctx, client, request.GetInstanceId(), result) {
+		outcome := w.completeEntityBatchResult(ctx, client, request.GetInstanceId(), result)
+		if outcome == workItemCompleted {
 			batchTrace.Emit(result, failedAt, failedAt)
 		}
-		return
+		return outcome
 	}
 	executor, ok := w.executor.(task.EntityExecutor)
 	if !ok {
 		w.logger.Error("task executor does not support entity work items")
-		w.abandonEntity(ctx, client, completionToken)
-		return
+		return w.abandonEntity(ctx, client, completionToken)
 	}
 	entityStartedAt := time.Now()
 	result, err := executeEntitySafely(dttrace.WithEntityBatch(ctx, batchTrace), executor, batch)
@@ -687,8 +731,7 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 	if err != nil {
 		if entityProcessingCanceled(ctx, err) {
 			w.logger.Warnf("%s: entity execution canceled; abandoning work item", request.GetInstanceId())
-			w.abandonEntity(ctx, client, completionToken)
-			return
+			return w.abandonEntity(ctx, client, completionToken)
 		}
 		w.logger.Errorf("%s: entity execution failed: %v", request.GetInstanceId(), err)
 		result = newEntityBatchFailure(completionToken, err)
@@ -705,15 +748,16 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 	if err := largepayload.TransformEntityBatchResult(ctx, w.options.largePayloads, result); err != nil {
 		w.logger.Errorf("%s: failed to externalize entity batch payloads: %v", request.GetInstanceId(), err)
 		if entityProcessingCanceled(ctx, err) {
-			w.abandonEntity(ctx, client, completionToken)
-			return
+			return w.abandonEntity(ctx, client, completionToken)
 		}
 		result = newEntityBatchFailure(completionToken, err)
 	}
 
-	if w.completeEntityBatchResult(ctx, client, request.GetInstanceId(), result) {
+	outcome := w.completeEntityBatchResult(ctx, client, request.GetInstanceId(), result)
+	if outcome == workItemCompleted {
 		batchTrace.Emit(result, entityStartedAt, entityEndedAt)
 	}
+	return outcome
 }
 
 func executeEntitySafely(
@@ -792,7 +836,7 @@ func (w *TaskHubGrpcWorker) completeEntityBatchResult(
 	client protos.TaskHubSidecarServiceClient,
 	instanceID string,
 	result *protos.EntityBatchResult,
-) bool {
+) workItemSettlement {
 	err := w.executeRPCWithRetry(ctx, "complete entity task", func(callCtx context.Context) error {
 		_, callErr := client.CompleteEntityTask(callCtx, result)
 		return callErr
@@ -800,13 +844,12 @@ func (w *TaskHubGrpcWorker) completeEntityBatchResult(
 	if err != nil {
 		if isWorkItemGone(err) {
 			w.logger.Warnf("%s: entity work item was no longer available before completion", instanceID)
-			return false
+			return workItemOwnershipLost
 		}
 		w.logger.Errorf("%s: failed to complete entity work item: %v", instanceID, err)
-		w.abandonEntity(ctx, client, result.CompletionToken)
-		return false
+		return w.abandonEntity(ctx, client, result.CompletionToken)
 	}
-	return true
+	return workItemCompleted
 }
 
 func orchestrationWorkItemIdentity(pastEvents, newEvents []*protos.HistoryEvent) (string, string, bool) {
@@ -873,58 +916,55 @@ func (w *TaskHubGrpcWorker) abandonOrchestration(
 	ctx context.Context,
 	client protos.TaskHubSidecarServiceClient,
 	completionToken string,
-) {
-	if completionToken == "" {
-		w.logger.Warn("cannot abandon orchestration work item without a completion token")
-		return
-	}
-	if err := w.executeRPCWithRetry(ctx, "abandon orchestration task", func(callCtx context.Context) error {
+) workItemSettlement {
+	return w.abandon(ctx, "orchestration", completionToken, func(callCtx context.Context) error {
 		_, callErr := client.AbandonTaskOrchestratorWorkItem(callCtx, &protos.AbandonOrchestrationTaskRequest{
 			CompletionToken: completionToken,
 		})
 		return callErr
-	}); err != nil {
-		w.logger.Errorf("failed to abandon orchestration work item: %v", err)
-	}
+	})
 }
 
 func (w *TaskHubGrpcWorker) abandonActivity(
 	ctx context.Context,
 	client protos.TaskHubSidecarServiceClient,
 	completionToken string,
-) {
-	if completionToken == "" {
-		w.logger.Warn("cannot abandon activity work item without a completion token")
-		return
-	}
-	if err := w.executeRPCWithRetry(ctx, "abandon activity task", func(callCtx context.Context) error {
+) workItemSettlement {
+	return w.abandon(ctx, "activity", completionToken, func(callCtx context.Context) error {
 		_, callErr := client.AbandonTaskActivityWorkItem(callCtx, &protos.AbandonActivityTaskRequest{
 			CompletionToken: completionToken,
 		})
 		return callErr
-	}); err != nil {
-		w.logger.Errorf("failed to abandon activity work item: %v", err)
-	}
+	})
 }
 
 func (w *TaskHubGrpcWorker) abandonEntity(
 	ctx context.Context,
 	client protos.TaskHubSidecarServiceClient,
 	completionToken string,
-) {
-	if completionToken == "" {
-		w.logger.Warn("cannot abandon unsupported entity work item without a completion token")
-		return
-	}
-	abandonCtx := context.WithoutCancel(ctx)
-	if err := w.executeRPCWithRetry(abandonCtx, "abandon entity task", func(callCtx context.Context) error {
+) workItemSettlement {
+	return w.abandon(context.WithoutCancel(ctx), "entity", completionToken, func(callCtx context.Context) error {
 		_, callErr := client.AbandonTaskEntityWorkItem(callCtx, &protos.AbandonEntityTaskRequest{
 			CompletionToken: completionToken,
 		})
 		return callErr
-	}); err != nil {
-		w.logger.Errorf("failed to abandon unsupported entity work item: %v", err)
+	})
+}
+
+func (w *TaskHubGrpcWorker) abandon(ctx context.Context, kind, token string, action func(context.Context) error) workItemSettlement {
+	if token == "" {
+		w.logger.Warnf("cannot abandon %s work item without a completion token", kind)
+		return workItemUnsettled
 	}
+	err := w.executeRPCWithRetry(ctx, "abandon "+kind+" task", action)
+	if isWorkItemGone(err) {
+		w.logger.Warnf("%s work item was no longer available before abandonment", kind)
+		return workItemOwnershipLost
+	} else if err != nil {
+		w.logger.Errorf("failed to abandon %s work item: %v", kind, err)
+		return workItemUnsettled
+	}
+	return workItemAbandoned
 }
 
 func (w *TaskHubGrpcWorker) executeRPCWithRetry(

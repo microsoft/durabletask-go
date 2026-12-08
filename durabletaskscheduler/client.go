@@ -69,9 +69,13 @@ func NewClient(
 		prepared.ChannelRecreateMinInterval,
 		logger,
 	)
-	// Caller options come first so the DTS-owned settings below take
+	// DTS defaults come before caller options so callers can override them.
+	// Caller options come before the DTS-owned settings below so those take
 	// precedence; ScheduledTasks must encode with the same converter.
-	configuredOptions := append([]durabletaskclient.TaskHubGrpcClientOption{}, clientOptions...)
+	configuredOptions := []durabletaskclient.TaskHubGrpcClientOption{
+		durabletaskclient.WithListenerReconnectOnUnconfirmedAbandonment(true),
+	}
+	configuredOptions = append(configuredOptions, clientOptions...)
 	configuredOptions = append(configuredOptions, durabletaskclient.WithDataConverter(prepared.DataConverter))
 	if prepared.LargePayloads != nil {
 		configuredOptions = append(configuredOptions, durabletaskclient.WithLargePayloads(prepared.LargePayloads))
