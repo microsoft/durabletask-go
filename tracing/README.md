@@ -86,7 +86,7 @@ As a result:
 - A running, suspended, or never-completing orchestration has no exported
   orchestration span yet. Its exported children can appear under a parent that
   your backend doesn't show until the orchestration completes. If the
-  orchestration is purged or abandoned first, the parent never appears.
+  orchestration is purged before it completes, the parent never appears.
 - If tracing is enabled while an orchestration is already running, its span
   starts at the first traced dispatch.
 - The JavaScript SDK works differently. It emits one SERVER span per dispatch.
@@ -100,7 +100,7 @@ omitted when the task is unversioned. Entity names are lowercase, as in
 | Operation | Span name | Kind and parent |
 | --- | --- | --- |
 | Client schedules orchestration | `create_orchestration:<name>` | PRODUCER under caller |
-| Orchestration execution | `orchestration:<name>` | SERVER under create span, or under the propagated caller context when client tracing is off; trace root without caller context |
+| Orchestration execution | `orchestration:<name>` | SERVER under create span, or under the propagated caller context when client tracing is off; trace root without a propagated parent trace context |
 | Activity scheduling | `activity:<name>` | CLIENT under orchestration |
 | Activity execution | `activity:<name>` | SERVER under scheduling span; active in `ActivityContext.Context()` |
 | Sub-orchestration scheduling | `orchestration:<child>` | CLIENT under parent orchestration |
@@ -133,7 +133,9 @@ When each kind of span is exported:
   They use the operation result's timestamps.
   `EntityContext.Context()` carries the operation's span context as a
   non-recording span, so application spans that you start from it nest under
-  the operation span.
+  the operation span. That span reports the worker's tracer provider, so
+  instrumentation such as `otelhttp` that finds its provider from the context
+  also records children.
 
 Replayed history emits no new spans. Orchestration spans aren't live inside the
 orchestrator. An application span that you start from orchestrator code isn't
@@ -155,9 +157,11 @@ names and kinds:
 
 Failures get an error status. Successful spans leave the status unset.
 
-Without caller context, an orchestration becomes the root of a new trace. Its
-trace ID is derived from the orchestration's persisted identity, not from the
-base ID generator. With the default parent-based sampler, sampling follows the
+Without a propagated parent trace context, an orchestration becomes the root of
+a new trace. Its trace ID is derived from the orchestration's persisted
+identity, not from the base ID generator. With client tracing enabled, the
+`create_orchestration` span is propagated as the parent when the provider
+returns a valid span context, even when the caller has no active span. With the default parent-based sampler, sampling follows the
 propagated trace flags and keeps tracestate, so unsampled orchestration trees
 stay unsampled. Custom base samplers also control child-span decisions; use
 `sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))` for ratio sampling that
@@ -182,7 +186,7 @@ and [durabletask-js](https://github.com/microsoft/durabletask-js)
 | Instrumentation scope | `Microsoft.DurableTask` | `Microsoft.DurableTask` | `durabletask` | `Microsoft.DurableTask` |
 | Client create orchestration and raise event | PRODUCER | PRODUCER | PRODUCER | PRODUCER |
 | Orchestration span | One logical SERVER span per execution, with persisted ID and start time | One logical SERVER span per execution, with persisted ID and start time | One logical SERVER span per execution, with persisted ID and start time | One SERVER span per dispatch that starts at the dispatch, with `durabletask.task.replay_span_id` and `replay_start_time` attributes |
-| Orchestration without caller context | New root trace | No orchestration span | New root trace | Uses the active context, or a new root trace if there isn't one |
+| Orchestration without a propagated parent trace context | New root trace | No orchestration span | New root trace | Uses the active context, or a new root trace if there isn't one |
 | Export timing | After the backend accepts the completion | Before the completion is accepted | Before the completion is accepted | Before the completion is accepted |
 | Activity and sub-orchestration scheduling and execution | CLIENT and SERVER | CLIENT and SERVER | CLIENT and SERVER | CLIENT and SERVER. The CLIENT span doesn't reuse the propagated span ID, so the SERVER span's parent is never exported |
 | Durable timers | `orchestration:<name>:timer` INTERNAL | `orchestration:<name>:timer` INTERNAL | `orchestration:<name>:timer` INTERNAL | `orchestration:<name>:timer` INTERNAL |

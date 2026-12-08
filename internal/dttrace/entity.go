@@ -102,17 +102,33 @@ func WithEntityBatch(ctx context.Context, batch *EntityBatch) context.Context {
 	return context.WithValue(ctx, entityBatchKey{}, batch)
 }
 
-// EntityOperationSpanContext returns the reserved, non-recording span context
-// of the operation at index in the batch attached to ctx. It returns an invalid
-// span context when tracing is disabled or requestID does not match.
-func EntityOperationSpanContext(ctx context.Context, index int, requestID string) trace.SpanContext {
+// EntityOperationSpan returns the reserved, non-recording span of the
+// operation at index in the batch attached to ctx. Its TracerProvider is the
+// worker's provider, so instrumentation that discovers its tracer from the
+// span in a context records children of the operation span. It returns nil
+// when tracing is disabled or requestID does not match.
+func EntityOperationSpan(ctx context.Context, index int, requestID string) trace.Span {
 	batch, _ := ctx.Value(entityBatchKey{}).(*EntityBatch)
 	if batch == nil || index < 0 || index >= len(batch.operations) ||
-		batch.operations[index].requestID != requestID {
-		return trace.SpanContext{}
+		batch.operations[index].requestID != requestID ||
+		!batch.operations[index].spanContext.IsValid() {
+		return nil
 	}
-	return batch.operations[index].spanContext
+	spanContext := batch.operations[index].spanContext
+	return reservedSpan{
+		Span:     trace.SpanFromContext(trace.ContextWithSpanContext(context.Background(), spanContext)),
+		provider: batch.tracer.provider,
+	}
 }
+
+// reservedSpan is a non-recording span that reports the worker's provider
+// instead of the no-op provider of [trace.ContextWithSpanContext].
+type reservedSpan struct {
+	trace.Span
+	provider trace.TracerProvider
+}
+
+func (s reservedSpan) TracerProvider() trace.TracerProvider { return s.provider }
 
 // Emit exports the reserved operation spans. Call it only after the backend
 // accepts result, so rejected or abandoned batches export nothing. start and
@@ -252,13 +268,12 @@ func (o *Orchestration) completeEntity(
 		o.entitySpan(id, call.operation, false, call.taskID, start, end, call.scheduled, failure))
 }
 
-// entitySignal is the minimal state of a signal action. Its span is built
-// only when the signal is queued for export.
+// entitySignal is the minimal state of a signal action made outside replay.
+// Its span is built only when the signal is queued for export.
 type entitySignal struct {
-	id        api.EntityID
-	signal    *protos.EntityOperationSignaledEvent
-	at        time.Time
-	replaying bool
+	id     api.EntityID
+	signal *protos.EntityOperationSignaledEvent
+	at     time.Time
 }
 
 type entitySignalKey struct {
@@ -277,28 +292,24 @@ type entitySignalKey struct {
 //     dispatch, so this is defensive and best effort: the acknowledgement
 //     proves an earlier response carrying the signal was accepted, and the
 //     span exports twice if the worker that sent it also exported it.
-//   - A signal issued while replaying exports only if it is still in the
-//     response and no acknowledgement with its ID and request ID appears in
-//     the request. A buffered event can create a new action while the replay
-//     engine still reports replaying, and a turn budget can defer an
-//     acknowledgement, so the request rather than the replay flag decides.
+//   - A signal issued while replaying records nothing. It exports only if it
+//     is still in the response and no acknowledgement with its ID and request
+//     ID appears in the request. A buffered event can create a new action
+//     while the replay engine still reports replaying, and a turn budget can
+//     defer an acknowledgement, so the request rather than the replay flag
+//     decides.
 func (o *Orchestration) RecordEntitySignal(action *protos.OrchestratorAction, id api.EntityID, replaying bool) {
-	if !o.Enabled() {
-		return
-	}
-	signal := action.GetSendEntityMessage().GetEntityOperationSignaled()
-	key := entitySignalKey{eventID: action.Id, requestID: signal.GetRequestId()}
-	if _, acknowledged := o.entityAcks[key]; acknowledged && replaying {
+	if !o.Enabled() || replaying {
 		return
 	}
 	if o.entitySignals == nil {
 		o.entitySignals = make(map[int32]entitySignal)
 	}
-	recorded := entitySignal{id: id, signal: signal, replaying: replaying}
-	if !replaying {
-		recorded.at = time.Now()
+	o.entitySignals[action.Id] = entitySignal{
+		id:     id,
+		signal: action.GetSendEntityMessage().GetEntityOperationSignaled(),
+		at:     time.Now(),
 	}
-	o.entitySignals[action.Id] = recorded
 }
 
 // ConfirmEntitySignal queues a signal consumed in the same dispatch only after
@@ -307,30 +318,42 @@ func (o *Orchestration) ConfirmEntitySignal(eventID int32, replaying bool) {
 	if !o.Enabled() {
 		return
 	}
-	if recorded, ok := o.entitySignals[eventID]; ok && !recorded.replaying && !replaying {
-		o.pending = append(o.pending, o.signalSpanFor(eventID, recorded))
+	if recorded, ok := o.entitySignals[eventID]; ok && !replaying {
+		o.pending = append(o.pending, o.signalSpanFor(eventID, recorded.id, recorded.signal, recorded.at))
 	}
 	delete(o.entitySignals, eventID)
 }
 
 // signalSpan returns the span for a signal action left in an accepted
-// response, or false when it was not recorded or was already exported.
+// response, or false when an earlier response already exported it.
 func (o *Orchestration) signalSpan(action *protos.OrchestratorAction) (pendingSpan, bool) {
-	recorded, ok := o.entitySignals[action.Id]
-	if !ok {
+	if recorded, ok := o.entitySignals[action.Id]; ok {
+		return o.signalSpanFor(action.Id, recorded.id, recorded.signal, recorded.at), true
+	}
+	signal := action.GetSendEntityMessage().GetEntityOperationSignaled()
+	o.loadAcks()
+	if _, acknowledged := o.entityAcks[entitySignalKey{eventID: action.Id, requestID: signal.GetRequestId()}]; acknowledged {
 		return pendingSpan{}, false
 	}
-	return o.signalSpanFor(action.Id, recorded), true
+	id, err := api.EntityIDFromString(signal.GetTargetInstanceId().GetValue())
+	if err != nil {
+		return pendingSpan{}, false
+	}
+	return o.signalSpanFor(action.Id, id, signal, time.Time{}), true
 }
 
-func (o *Orchestration) signalSpanFor(eventID int32, recorded entitySignal) pendingSpan {
-	at := recorded.at
+func (o *Orchestration) signalSpanFor(
+	eventID int32,
+	id api.EntityID,
+	signal *protos.EntityOperationSignaledEvent,
+	at time.Time,
+) pendingSpan {
 	if at.IsZero() {
 		at = o.responseTime
 	}
 	if at.IsZero() {
 		at = time.Now()
 	}
-	return o.entitySpan(recorded.id, recorded.signal.GetOperation(), true, eventID,
-		at, at, recorded.signal.GetScheduledTime(), nil)
+	return o.entitySpan(id, signal.GetOperation(), true, eventID,
+		at, at, signal.GetScheduledTime(), nil)
 }

@@ -27,9 +27,10 @@ type Client struct {
 // it with a deadline-bound Hello call.
 // A nil logger uses [api.DefaultLogger]. clientOptions configure client
 // behavior that Options does not cover, such as client.WithTracerProvider to
-// enable client spans. Configure data conversion, large payloads, and the
-// default version through Options rather than the equivalent client options;
-// for example, ScheduledTasks always encodes with Options.DataConverter.
+// enable client spans. Data conversion always comes from Options, overriding
+// client.WithDataConverter, so direct operations and ScheduledTasks encode
+// payloads the same way. Large payloads and the default version set in Options
+// likewise override the equivalent client options.
 func NewClient(
 	ctx context.Context,
 	options *Options,
@@ -68,15 +69,20 @@ func NewClient(
 		prepared.ChannelRecreateMinInterval,
 		logger,
 	)
+	// DTS defaults come before caller options so callers can override them.
+	// Caller options come before the DTS-owned settings below so those take
+	// precedence; ScheduledTasks must encode with the same converter.
 	configuredOptions := []durabletaskclient.TaskHubGrpcClientOption{
-		durabletaskclient.WithLargePayloads(prepared.LargePayloads),
-		durabletaskclient.WithDataConverter(prepared.DataConverter),
 		durabletaskclient.WithListenerReconnectOnUnconfirmedAbandonment(true),
+	}
+	configuredOptions = append(configuredOptions, clientOptions...)
+	configuredOptions = append(configuredOptions, durabletaskclient.WithDataConverter(prepared.DataConverter))
+	if prepared.LargePayloads != nil {
+		configuredOptions = append(configuredOptions, durabletaskclient.WithLargePayloads(prepared.LargePayloads))
 	}
 	if prepared.Versioning != nil && prepared.Versioning.DefaultVersion != "" {
 		configuredOptions = append(configuredOptions, durabletaskclient.WithDefaultVersion(prepared.Versioning.DefaultVersion))
 	}
-	configuredOptions = append(configuredOptions, clientOptions...)
 	return &Client{
 		TaskHubGrpcClient: durabletaskclient.NewTaskHubGrpcClient(connection, logger, configuredOptions...),
 		connection:        connection,
