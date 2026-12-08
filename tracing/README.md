@@ -160,8 +160,8 @@ Failures get an error status. Successful spans leave the status unset.
 Without a propagated parent trace context, an orchestration becomes the root of
 a new trace. Its trace ID is derived from the orchestration's persisted
 identity, not from the base ID generator. With client tracing enabled, the
-`create_orchestration` span is always propagated as the parent, even when the
-caller has no active span. With the default parent-based sampler, sampling follows the
+`create_orchestration` span is propagated as the parent when the provider
+returns a valid span context, even when the caller has no active span. With the default parent-based sampler, sampling follows the
 propagated trace flags and keeps tracestate, so unsampled orchestration trees
 stay unsampled. Custom base samplers also control child-span decisions; use
 `sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))` for ratio sampling that
