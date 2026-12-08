@@ -64,8 +64,13 @@ type affinityTestStream struct {
 func (s affinityTestStream) Header() (metadata.MD, error) { return s.header() }
 func (s affinityTestStream) Context() context.Context     { return s.ctx }
 
-func tlsPeerContext() context.Context {
-	return peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{}})
+func tlsPeerContext() context.Context { return tlsPeerContextFor("") }
+
+// tlsPeerContextFor describes a stream over a TLS connection that was verified
+// for serverName.
+func tlsPeerContextFor(serverName string) context.Context {
+	info := credentials.TLSInfo{State: tls.ConnectionState{ServerName: serverName}}
+	return peer.NewContext(context.Background(), &peer.Peer{AuthInfo: info})
 }
 
 func outgoingAffinityHeader(ctx context.Context) (string, bool) {
@@ -337,10 +342,57 @@ func TestWorkerAffinityOutgoingSkipsCookiesThatExpired(t *testing.T) {
 	require.False(t, ok)
 }
 
+// The Domain attribute is checked against the name that the TLS connection was
+// verified for. The test certificate is valid for "localhost" only.
+func TestWorkerAffinityHonorsCookieDomain(t *testing.T) {
+	server := newAffinityTestServer([]string{
+		"test-host-only=1",
+		"test-same-domain=2; Domain=localhost; Secure",
+		"test-leading-dot=3; Domain=.localhost",
+		"test-other-domain=4; Domain=other.test",
+		"test-suffix=5; Domain=host",
+	})
+	harness := newAffinityTLSHarness(t, server)
+	startCompletionTestWorker(t, harness, 3, 1000)
+	stream := awaitCompletionTest(t, server.streams)
+
+	stream.commands <- completionTestActivity("activity")
+	for _, call := range awaitAffinityCalls(t, server, 1) {
+		require.Equal(t, []string{"test-host-only=1; test-same-domain=2; test-leading-dot=3"}, call.cookies, call.method)
+	}
+}
+
+func TestWorkerAffinityUsesTheVerifiedServerName(t *testing.T) {
+	capture := func(host string, setCookie string) *workerAffinity {
+		affinity := &workerAffinity{stream: affinityTestStream{ctx: tlsPeerContextFor(host), header: func() (metadata.MD, error) {
+			return metadata.Pairs("set-cookie", setCookie), nil
+		}}}
+		affinity.capture()
+		return affinity
+	}
+	header := func(affinity *workerAffinity) (string, bool) {
+		return outgoingAffinityHeader(affinity.outgoing(context.Background()))
+	}
+
+	got, ok := header(capture("service.example.test", "test-affinity=abc123; Domain=example.test"))
+	require.True(t, ok)
+	require.Equal(t, "test-affinity=abc123", got)
+
+	_, ok = header(capture("service.example.test", "test-affinity=abc123; Domain=other.test"))
+	require.False(t, ok)
+
+	// Without a verified name, only host-only cookies can be attributed to the endpoint.
+	_, ok = header(capture("", "test-affinity=abc123; Domain=example.test"))
+	require.False(t, ok)
+	got, ok = header(capture("", "test-affinity=abc123"))
+	require.True(t, ok)
+	require.Equal(t, "test-affinity=abc123", got)
+}
+
 // A service can only direct affinity cookies to connections that are verifiably
 // the endpoint that set them, over TLS.
 func TestWorkerAffinityIsNotSentOverPlaintext(t *testing.T) {
-	server := newAffinityTestServer([]string{"test-affinity=abc123"})
+	server := newAffinityTestServer([]string{"test-affinity=abc123; Secure", "test-host-only=1"})
 	harness := newCompletionTestHarness(t, server)
 	startCompletionTestWorker(t, harness, 3, 1000)
 	stream := awaitCompletionTest(t, server.streams)
@@ -408,7 +460,7 @@ func TestParseAffinityCookies(t *testing.T) {
 	}{
 		{"none", nil, nil},
 		{"plain", []string{"test-affinity=abc123"}, []string{"test-affinity=abc123"}},
-		{"attributes are not replayed", []string{"test-affinity=abc123; Domain=example.test; Path=/; Secure; HttpOnly; SameSite=Lax"}, []string{"test-affinity=abc123"}},
+		{"attributes are not replayed", []string{"test-affinity=abc123; Path=/; Secure; HttpOnly; SameSite=Lax"}, []string{"test-affinity=abc123"}},
 		{"quoted value", []string{`test-affinity="a b"`}, []string{`test-affinity="a b"`}},
 		{"service path", []string{"test-affinity=abc123; Path=/TaskHubSidecarService"}, []string{"test-affinity=abc123"}},
 		{"service path with trailing slash", []string{"test-affinity=abc123; Path=/TaskHubSidecarService/"}, []string{"test-affinity=abc123"}},
@@ -430,19 +482,46 @@ func TestParseAffinityCookies(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, pairs(parseAffinityCookies(tc.values, now)))
+			require.Equal(t, tc.want, pairs(parseAffinityCookies(tc.values, now, "service.example.test")))
+		})
+	}
+
+	domainTests := []struct {
+		name   string
+		values []string
+		host   string
+		want   []string
+	}{
+		{"host-only cookie without a known host", []string{"test-a=1"}, "", []string{"test-a=1"}},
+		{"same domain", []string{"test-a=1; Domain=service.example.test"}, "service.example.test", []string{"test-a=1"}},
+		{"leading dot and case are ignored", []string{"test-a=1; Domain=.Example.TEST"}, "Service.Example.Test.", []string{"test-a=1"}},
+		{"parent domain", []string{"test-a=1; Domain=example.test"}, "service.example.test", []string{"test-a=1"}},
+		{"different domain", []string{"test-a=1; Domain=other.test"}, "service.example.test", nil},
+		{"sibling domain", []string{"test-a=1; Domain=api.example.test"}, "service.example.test", nil},
+		{"child domain", []string{"test-a=1; Domain=deep.service.example.test"}, "service.example.test", nil},
+		{"suffix that is not a label boundary", []string{"test-a=1; Domain=ample.test"}, "service.example.test", nil},
+		{"domain without a known host", []string{"test-a=1; Domain=example.test"}, "", nil},
+		{"domain of an IP address host", []string{"test-a=1; Domain=0.0.1"}, "127.0.0.1", nil},
+		{"same IP address", []string{"test-a=1; Domain=127.0.0.1"}, "127.0.0.1", []string{"test-a=1"}},
+		{"different domain keeps the existing cookie", []string{"test-a=1", "test-a=2; Domain=other.test"}, "service.example.test", []string{"test-a=1"}},
+		{"a deletion for another domain is ignored", []string{"test-a=1", "test-a=; Max-Age=0; Domain=other.test"}, "service.example.test", []string{"test-a=1"}},
+		{"secure cookie", []string{"test-a=1; Secure"}, "service.example.test", []string{"test-a=1"}},
+	}
+	for _, tc := range domainTests {
+		t.Run("domain/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, pairs(parseAffinityCookies(tc.values, now, tc.host)))
 		})
 	}
 
 	t.Run("max-age sets expiry", func(t *testing.T) {
-		cookies := parseAffinityCookies([]string{"test-a=1; Max-Age=60"}, now)
+		cookies := parseAffinityCookies([]string{"test-a=1; Max-Age=60"}, now, "")
 		require.Len(t, cookies, 1)
 		require.Equal(t, now.Add(time.Minute), cookies[0].expires)
 	})
 	t.Run("header size is capped", func(t *testing.T) {
 		// Two cookies of half the cap plus the "; " separator exceed it by two bytes.
 		value := strings.Repeat("x", maxAffinityCookieBytes/2-len("test-a="))
-		cookies := parseAffinityCookies([]string{"test-a=" + value, "test-b=" + value, "test-c=1"}, now)
+		cookies := parseAffinityCookies([]string{"test-a=" + value, "test-b=" + value, "test-c=1"}, now, "")
 		require.Len(t, cookies, 2)
 		require.Equal(t, "test-a="+value, cookies[0].pair)
 		require.Equal(t, "test-c=1", cookies[1].pair)

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -40,9 +41,10 @@ type affinityHeaderKey struct{}
 // The value belongs to one stream generation. It is captured only from a stream
 // that runs over TLS, and the generation's transport sends it only to the
 // connection that opened the stream or to a connection with the same target. It
-// is never shared with a later stream or another endpoint, so the Domain and
-// Secure attributes are satisfied by construction and are not evaluated. Cookie
-// names and values are never logged.
+// is never shared with a later stream or another endpoint. A cookie with a
+// Domain attribute is kept only if the domain matches the host that the TLS
+// connection was verified for. Because capture requires TLS, the Secure
+// attribute is satisfied. Cookie names and values are never logged.
 type workerAffinity struct {
 	stream interface {
 		Header() (metadata.MD, error)
@@ -61,16 +63,19 @@ func (a *workerAffinity) capture() {
 	if a == nil || !a.captured.CompareAndSwap(false, true) {
 		return
 	}
-	if p, ok := peer.FromContext(a.stream.Context()); !ok {
+	p, ok := peer.FromContext(a.stream.Context())
+	if !ok {
 		return
-	} else if _, tls := p.AuthInfo.(credentials.TLSInfo); !tls {
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
 		return
 	}
 	md, err := a.stream.Header()
 	if err != nil {
 		return
 	}
-	cookies := parseAffinityCookies(md.Get("set-cookie"), time.Now())
+	cookies := parseAffinityCookies(md.Get("set-cookie"), time.Now(), info.State.ServerName)
 	a.cookies.Store(&cookies)
 }
 
@@ -100,15 +105,20 @@ func (a *workerAffinity) outgoing(ctx context.Context) context.Context {
 
 // parseAffinityCookies applies standard cookie handling to Set-Cookie header
 // values: a later cookie replaces an earlier one with the same name, an expired
-// or deleted cookie removes it, and malformed cookies or cookies whose Path does
-// not cover the worker service are ignored. The count and total size are capped;
-// a replacement that would exceed a cap is ignored and the cookie it would
-// replace stays.
-func parseAffinityCookies(values []string, now time.Time) []affinityCookie {
+// or deleted cookie removes it, and malformed cookies, cookies whose Path does
+// not cover the worker service, and cookies whose Domain does not match host are
+// ignored. A cookie without a Domain belongs to host itself. The count and total
+// size are capped; a replacement that would exceed a cap is ignored and the
+// cookie it would replace stays.
+//
+// host is the name that the TLS connection was verified for. When it is empty,
+// for example for a connection to an IP address, every cookie with a Domain is
+// ignored.
+func parseAffinityCookies(values []string, now time.Time, host string) []affinityCookie {
 	var cookies []affinityCookie
 	for _, value := range values {
 		cookie, err := http.ParseSetCookie(value)
-		if err != nil || cookie.Valid() != nil || !coversWorkerService(cookie.Path) {
+		if err != nil || cookie.Valid() != nil || !coversWorkerService(cookie.Path) || !coversHost(cookie.Domain, host) {
 			continue
 		}
 		rest := make([]affinityCookie, 0, len(cookies)+1)
@@ -153,4 +163,27 @@ func headerBytes(cookies []affinityCookie) int {
 func coversWorkerService(path string) bool {
 	path = strings.TrimSuffix(path, "/")
 	return path == "" || path == workerServicePath
+}
+
+// coversHost applies the domain-match rule of RFC 6265 to a cookie Domain
+// attribute. An empty domain is a host-only cookie, which belongs to the host
+// that set it. Otherwise the host must equal the domain or be a subdomain of
+// it; an IP address matches only by equality.
+func coversHost(domain, host string) bool {
+	if domain == "" {
+		return true
+	}
+	domain = normalizeHostName(strings.TrimPrefix(domain, "."))
+	host = normalizeHostName(host)
+	if domain == "" || host == "" {
+		return false
+	}
+	if host == domain {
+		return true
+	}
+	return net.ParseIP(host) == nil && strings.HasSuffix(host, "."+domain)
+}
+
+func normalizeHostName(name string) string {
+	return strings.TrimSuffix(strings.ToLower(name), ".")
 }
