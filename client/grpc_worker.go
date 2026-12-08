@@ -591,8 +591,10 @@ type grpcWorkerConnection struct {
 	pendingChanged    *sync.Cond
 	pendingWorkItems  int
 	intakeClosed      bool
+	silenceExpired    bool
 	recoveryRequested chan struct{}
 	recoveryDrained   chan struct{}
+	recoveryDeadline  time.Time // published by closing recoveryRequested
 	settled           atomic.Bool
 }
 
@@ -616,10 +618,23 @@ func (c *grpcWorkerConnection) recordSettlement(outcome workItemSettlement) {
 	}
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	if !c.intakeClosed {
+	if !c.intakeClosed && !c.silenceExpired {
 		c.intakeClosed = true
+		c.recoveryDeadline = time.Now().Add(settlementDrainTimeout)
 		close(c.recoveryRequested)
 	}
+}
+
+func (c *grpcWorkerConnection) expireSilence(intakeCtx context.Context) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if intakeCtx.Err() != nil || c.intakeClosed || c.silenceExpired {
+		return
+	}
+	// Claim cancellation before touching the transport. A late settlement
+	// failure cannot drain a stream whose leases are already being released.
+	c.silenceExpired = true
+	c.cancelStream()
 }
 
 func (c *grpcWorkerConnection) recovering() bool {

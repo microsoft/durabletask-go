@@ -273,9 +273,13 @@ promptly.
 
 DTS workers (including `Client.StartWorkItemListener`) reconnect if they cannot
 confirm abandonment, even if health pings keep arriving. They stop dispatching
-from the affected stream and give other accepted work up to 30 seconds to settle
-before disconnecting. Disconnect releases outstanding leases for redelivery;
-it does not cancel handlers, so a long-running activity may overlap its retry.
+from the affected stream and give other accepted work up to 30 seconds from
+the first recovery request to settle. A later heartbeat timeout cannot cut
+that drain short; if the heartbeat timeout already canceled the stream, a
+later settlement failure does not start a drain. Disconnect releases
+outstanding leases for redelivery without canceling handlers. A long-running
+activity may overlap its retry, but both count against the same worker-wide
+activity limit, even when they belong to different stream generations.
 Successful abandonment and `NotFound` (ownership already lost) do not trigger
 recovery. Generic gRPC workers can opt in with
 `client.WithWorkerReconnectOnUnconfirmedAbandonment(true)` only if their backend

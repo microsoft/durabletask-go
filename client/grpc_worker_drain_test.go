@@ -121,6 +121,119 @@ func TestWorkerSettlementRecoveryBackoff(t *testing.T) {
 	})
 }
 
+type settlementTestRecv func() (*protos.WorkItem, error)
+
+func (recv settlementTestRecv) Recv() (*protos.WorkItem, error) { return recv() }
+
+func TestWorkerHeartbeatAndSettlementDrainOrdering(t *testing.T) {
+	const heartbeat = time.Second
+	for _, first := range []string{"heartbeat", "settlement"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				run := newRunLoopTestRun()
+				defer run.cancelIntake()
+				defer run.cancelProcessing()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				returnRead := make(chan struct{})
+				c := &grpcWorkerConnection{
+					cancelStream: cancel, recoveryRequested: make(chan struct{}), recoveryDrained: make(chan struct{}),
+					stream: settlementTestRecv(func() (*protos.WorkItem, error) {
+						<-ctx.Done()
+						<-returnRead
+						return nil, ctx.Err()
+					}),
+				}
+				w := newFakeWorker(t, nil, WithWorkerSilentDisconnectTimeout(heartbeat))
+				require.True(t, c.registerWorkItem(run))
+				require.True(t, c.registerWorkItem(run))
+				finishSlow := sync.OnceFunc(func() { c.finishWorkItem(run) })
+				defer finishSlow()
+				done := make(chan error, 1)
+				go func() { _, err := w.consumeConnection(run, c); done <- err }()
+				synctest.Wait()
+
+				if first == "heartbeat" {
+					time.Sleep(heartbeat)
+					synctest.Wait()
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+				}
+				c.recordSettlement(workItemUnsettled)
+				c.finishWorkItem(run)
+				close(returnRead)
+				synctest.Wait()
+				if first == "heartbeat" {
+					select {
+					case err := <-done:
+						require.ErrorIs(t, err, errSilentDisconnect)
+					default:
+						t.Fatal("a late settlement failure delayed an already canceled stream")
+					}
+				} else {
+					time.Sleep(2 * heartbeat)
+					synctest.Wait()
+					require.NoError(t, ctx.Err(), "heartbeat expiry must not release the slow handler's lease")
+					finishSlow()
+					require.ErrorIs(t, <-done, errSettlementRecovery)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerSettlementDeadlineStartsWithFirstRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		run := newRunLoopTestRun()
+		defer run.cancelIntake()
+		defer run.cancelProcessing()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := &grpcWorkerConnection{cancelStream: cancel, recoveryRequested: make(chan struct{}), recoveryDrained: make(chan struct{})}
+		w := newFakeWorker(t, nil)
+		for range 3 {
+			require.True(t, c.registerWorkItem(run))
+		}
+		c.recordSettlement(workItemUnsettled)
+		c.finishWorkItem(run)
+		// The recovery watcher observes the signal late. Neither that nor a
+		// second failed handler should give the remaining handler a new budget.
+		time.Sleep(settlementDrainTimeout / 2)
+		c.recordSettlement(workItemUnsettled)
+		c.finishWorkItem(run)
+		defer c.finishWorkItem(run)
+		done := make(chan error, 1)
+		go func() { _, err := w.consumeConnection(run, c); done <- err }()
+		synctest.Wait()
+		time.Sleep(settlementDrainTimeout/2 - time.Millisecond)
+		require.NoError(t, ctx.Err())
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.ErrorIs(t, ctx.Err(), context.Canceled, "the original deadline must release the intake stream")
+		require.ErrorIs(t, <-done, errSettlementRecovery)
+	})
+}
+
+func TestWorkerHeartbeatBeforeBufferedDeliveryKeepsItsDisconnectCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		run := newRunLoopTestRun()
+		defer run.cancelIntake()
+		defer run.cancelProcessing()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := &racingStream{ctx: ctx, item: completionTestActivity("buffered").item}
+		c := &grpcWorkerConnection{stream: stream, cancelStream: cancel, recoveryRequested: make(chan struct{}), recoveryDrained: make(chan struct{})}
+		w := newFakeWorker(t, nil, WithWorkerSilentDisconnectTimeout(time.Second))
+		item, err := w.receiveWorkItem(run, c)
+		require.NoError(t, err)
+		require.Same(t, stream.item, item)
+		c.recordSettlement(workItemUnsettled)
+		c.finishWorkItem(run)
+		_, err = w.receiveWorkItem(run, c)
+		require.ErrorIs(t, err, errSilentDisconnect)
+		require.False(t, c.recovering())
+	})
+}
+
 func TestWorkerDoesNotRecoverOnLostOwnershipOrWithoutOptIn(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
