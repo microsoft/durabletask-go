@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -46,6 +47,8 @@ func (s *fakeWorkItemsStream) Recv() (*protos.WorkItem, error) {
 		return result.item, result.err
 	}
 }
+
+func (*fakeWorkItemsStream) Header() (metadata.MD, error) { return nil, nil }
 
 type fakeHistoryStream struct {
 	protos.TaskHubSidecarService_StreamInstanceHistoryClient

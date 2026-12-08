@@ -31,6 +31,7 @@ type completionTestCall struct {
 	method    string
 	transport int
 	token     string
+	cookies   []string
 }
 
 type completionTestStream struct {
@@ -52,6 +53,11 @@ func newCompletionTestServer() *completionTestServer {
 		streams: make(chan *completionTestStream, 16),
 		calls:   make(chan completionTestCall, 2048),
 	}
+}
+
+func incomingCookies(ctx context.Context) []string {
+	md, _ := metadata.FromIncomingContext(ctx)
+	return md.Get("cookie")
 }
 
 func completionTransportID(ctx context.Context) int {
@@ -96,6 +102,7 @@ func (s *completionTestServer) CompleteActivityTask(ctx context.Context, request
 		method:    protos.TaskHubSidecarService_CompleteActivityTask_FullMethodName,
 		transport: completionTransportID(ctx),
 		token:     request.CompletionToken,
+		cookies:   incomingCookies(ctx),
 	}
 	if s.complete != nil {
 		if err := s.complete(ctx, request); err != nil {
@@ -118,6 +125,7 @@ func (s *completionTestServer) AbandonTaskActivityWorkItem(ctx context.Context, 
 		method:    protos.TaskHubSidecarService_AbandonTaskActivityWorkItem_FullMethodName,
 		transport: completionTransportID(ctx),
 		token:     request.CompletionToken,
+		cookies:   incomingCookies(ctx),
 	}
 	return &protos.AbandonActivityTaskResponse{}, nil
 }
@@ -138,6 +146,7 @@ func (s *completionTestServer) StreamInstanceHistory(_ *protos.StreamInstanceHis
 	s.calls <- completionTestCall{
 		method:    protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName,
 		transport: completionTransportID(stream.Context()),
+		cookies:   incomingCookies(stream.Context()),
 	}
 	return nil
 }
@@ -191,7 +200,7 @@ type completionTestHarness struct {
 	stats    *completionTestStats
 }
 
-func newCompletionTestHarness(t *testing.T, server *completionTestServer, options ...grpc.ServerOption) *completionTestHarness {
+func newCompletionTestHarness(t *testing.T, server protos.TaskHubSidecarServiceServer, options ...grpc.ServerOption) *completionTestHarness {
 	t.Helper()
 	harness := &completionTestHarness{
 		listener: bufconn.Listen(1024 * 1024),
@@ -278,6 +287,7 @@ func startCompletionTestWorker(t *testing.T, harness *completionTestHarness, add
 		executed <- struct{}{}
 		return "done", nil
 	}))
+	require.NoError(t, registry.AddOrchestratorN("orch", func(*task.OrchestrationContext) (any, error) { return nil, nil }))
 	options := []TaskHubGrpcWorkerOption{
 		WithMaxConcurrentOrchestrationWorkItems(1000),
 		WithMaxConcurrentActivityWorkItems(activityLimit),

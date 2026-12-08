@@ -141,6 +141,7 @@ func (w *TaskHubGrpcWorker) receiveWorkItem(run *grpcWorkerRun, connection *grpc
 	if workItem == nil {
 		return nil, status.Error(codes.Internal, "received a nil work item")
 	}
+	connection.affinity.capture()
 	if !connection.registerWorkItem(run) {
 		// Do not dispatch or abandon an unregistered delivery: disconnect
 		// releases its lease along with any other unsettled deliveries.
@@ -244,6 +245,9 @@ func (w *TaskHubGrpcWorker) dispatch(
 	abandon func(context.Context),
 	process func(context.Context) workItemSettlement,
 ) error {
+	// Every RPC for this work item, including retries and abandonment, derives
+	// from this context and carries the stream's routing cookies.
+	processingCtx := connection.affinity.outgoing(run.processingCtx)
 	select {
 	case slots <- struct{}{}:
 	default:
@@ -256,7 +260,7 @@ func (w *TaskHubGrpcWorker) dispatch(
 			return errSettlementRecovery
 		case <-run.intakeCtx.Done():
 			defer connection.finishWorkItem(run)
-			abandon(run.processingCtx)
+			abandon(processingCtx)
 			return run.intakeCtx.Err()
 		}
 	}
@@ -264,7 +268,7 @@ func (w *TaskHubGrpcWorker) dispatch(
 	if err := run.intakeCtx.Err(); err != nil {
 		<-slots
 		defer connection.finishWorkItem(run)
-		abandon(run.processingCtx)
+		abandon(processingCtx)
 		return err
 	}
 	if connection.recovering() {
@@ -277,7 +281,7 @@ func (w *TaskHubGrpcWorker) dispatch(
 			<-slots
 			connection.finishWorkItem(run)
 		}()
-		connection.recordSettlement(process(run.processingCtx))
+		connection.recordSettlement(process(processingCtx))
 	}()
 	return nil
 }

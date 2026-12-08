@@ -225,6 +225,8 @@ func (s *replayStream) Recv() (*protos.WorkItem, error) {
 	return nil, errSilentDisconnect
 }
 
+func (*replayStream) Header() (metadata.MD, error) { return nil, nil }
+
 // replaySchedulerClient hands out a fresh replayStream per stream generation.
 type replaySchedulerClient struct {
 	*fakeSchedulerClient
@@ -381,6 +383,8 @@ func (s *racingStream) Recv() (*protos.WorkItem, error) {
 	}
 	return s.item, nil
 }
+
+func (*racingStream) Header() (metadata.MD, error) { return nil, nil }
 
 type racingSchedulerClient struct {
 	*fakeSchedulerClient
