@@ -587,15 +587,16 @@ type grpcWorkerConnection struct {
 	cancelStream context.CancelFunc
 	closer       io.Closer
 
-	pendingMu         sync.Mutex
-	pendingChanged    *sync.Cond
-	pendingWorkItems  int
-	intakeClosed      bool
-	silenceExpired    bool
-	recoveryRequested chan struct{}
-	recoveryDrained   chan struct{}
-	recoveryDeadline  time.Time // published by closing recoveryRequested
-	settled           atomic.Bool
+	pendingMu          sync.Mutex
+	pendingChanged     *sync.Cond
+	pendingWorkItems   int
+	intakeClosed       bool
+	silenceExpired     bool
+	recoveryRequested  chan struct{}
+	recoveryDrained    chan struct{}
+	recoveryDeadline   time.Time // published by closing recoveryRequested
+	settledBeforeDrain bool      // published by closing recoveryRequested
+	settled            atomic.Bool
 }
 
 // recordSettlement runs while the delivery is still registered. Closing intake
@@ -607,8 +608,7 @@ func (c *grpcWorkerConnection) recordSettlement(outcome workItemSettlement) {
 	}
 	switch outcome {
 	case workItemCompleted, workItemAbandoned:
-		// One successful settlement is enough to reset backoff for this
-		// generation. Avoid a contended write for every successful delivery.
+		// A single success on either side of the first failure is enough.
 		if !c.settled.Load() {
 			c.settled.Store(true)
 		}
@@ -620,6 +620,9 @@ func (c *grpcWorkerConnection) recordSettlement(outcome workItemSettlement) {
 	defer c.pendingMu.Unlock()
 	if !c.intakeClosed && !c.silenceExpired {
 		c.intakeClosed = true
+		// Freeze the reset decision for this reconnect. Any later success
+		// resets the *next* reconnect without discounting this failure.
+		c.settledBeforeDrain = c.settled.Swap(false)
 		c.recoveryDeadline = time.Now().Add(settlementDrainTimeout)
 		close(c.recoveryRequested)
 	}
@@ -1255,13 +1258,16 @@ func (w *TaskHubGrpcWorker) runLoop(run *grpcWorkerRun, connection *grpcWorkerCo
 				w.options.silentDisconnectTimeout,
 			)
 		}
-		if connection.settled.Load() {
+		if connection.recovering() && connection.settledBeforeDrain {
 			nextSettlementDelay = reconnectBackoff.base
 		}
 		if errors.Is(err, errSettlementRecovery) {
 			// Pings prove intake is healthy, not that settlement has recovered.
 			reconnectBackoff.current = max(reconnectBackoff.current, nextSettlementDelay)
 			nextSettlementDelay = doubleDurationBounded(nextSettlementDelay, reconnectBackoff.max)
+		}
+		if connection.settled.Load() {
+			nextSettlementDelay = reconnectBackoff.base
 		}
 
 		for {

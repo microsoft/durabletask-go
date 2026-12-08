@@ -43,7 +43,8 @@ var _ interface {
 // fail; the in-memory service itself owns leases, redelivery and fresh tokens.
 type settlementTestServer struct {
 	*inmemory.Server
-	acceptAbandon bool
+	completeCode  codes.Code
+	abandonCode   codes.Code
 	firstDelivery sync.Once
 	firstToken    string
 	intakes       atomic.Int32
@@ -63,31 +64,35 @@ func (s *settlementTestServer) CompleteActivityTask(ctx context.Context, req *pr
 	s.firstDelivery.Do(func() { s.firstToken = req.CompletionToken })
 	if req.CompletionToken == s.firstToken {
 		s.failedCalls.Add(1)
-		return nil, status.Error(codes.Unavailable, "completion unavailable")
+		return nil, status.Error(s.completeCode, "injected before settlement")
 	}
 	return s.Server.CompleteActivityTask(ctx, req)
 }
 
 func (s *settlementTestServer) AbandonTaskActivityWorkItem(ctx context.Context, req *protos.AbandonActivityTaskRequest) (*protos.AbandonActivityTaskResponse, error) {
 	s.abandons.Add(1)
-	if s.acceptAbandon {
+	if s.abandonCode == codes.OK {
 		return s.Server.AbandonTaskActivityWorkItem(ctx, req)
 	}
-	return nil, status.Error(codes.Unavailable, "abandonment unavailable")
+	return nil, status.Error(s.abandonCode, "injected before settlement")
 }
 
 func TestDTSWorkerRecoversUnsettledActivity(t *testing.T) {
 	for _, tt := range []struct {
-		name          string
-		listener      bool
-		acceptAbandon bool
+		name                string
+		listener            bool
+		complete, abandon   codes.Code
+		completes, abandons int
 	}{
-		{name: "owned worker"},
-		{name: "borrowed listener", listener: true},
-		{name: "confirmed abandonment", acceptAbandon: true},
+		{name: "owned worker", complete: codes.Unavailable, abandon: codes.Unavailable, completes: 3, abandons: 3},
+		{name: "borrowed listener", listener: true, complete: codes.Unavailable, abandon: codes.Unavailable, completes: 3, abandons: 3},
+		{name: "confirmed abandonment", complete: codes.Unavailable, abandon: codes.OK, completes: 3, abandons: 1},
+		{name: "masked completion with accepted abandon", complete: codes.NotFound, abandon: codes.OK, completes: 1, abandons: 1},
+		{name: "masked completion and abandon", complete: codes.NotFound, abandon: codes.NotFound, completes: 1, abandons: 1},
+		{name: "masked abandon", complete: codes.Unavailable, abandon: codes.NotFound, completes: 3, abandons: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			server := &settlementTestServer{Server: inmemory.NewServer(), acceptAbandon: tt.acceptAbandon}
+			server := &settlementTestServer{Server: inmemory.NewServer(), completeCode: tt.complete, abandonCode: tt.abandon}
 			defer server.Close()
 			listener, stop := startBufconnServer(t, server)
 			defer stop()
@@ -126,14 +131,14 @@ func TestDTSWorkerRecoversUnsettledActivity(t *testing.T) {
 			id, err := c.ScheduleNewOrchestration(ctx, "run")
 			require.NoError(t, err)
 			result, err := c.WaitForOrchestrationCompletion(ctx, id, api.WithFetchPayloads(true))
-			require.NoError(t, err)
+			require.NoError(t, err, "completion failures=%d, abandon calls=%d, intake streams=%d",
+				server.failedCalls.Load(), server.abandons.Load(), server.intakes.Load())
 			require.Equal(t, `"done"`, result.SerializedOutput)
-			require.EqualValues(t, 3, server.failedCalls.Load())
-			if tt.acceptAbandon {
-				require.EqualValues(t, 1, server.abandons.Load())
+			require.EqualValues(t, tt.completes, server.failedCalls.Load())
+			require.EqualValues(t, tt.abandons, server.abandons.Load())
+			if tt.abandon == codes.OK {
 				require.EqualValues(t, 1, server.intakes.Load())
 			} else {
-				require.EqualValues(t, 3, server.abandons.Load())
 				require.EqualValues(t, 2, server.intakes.Load())
 			}
 		})

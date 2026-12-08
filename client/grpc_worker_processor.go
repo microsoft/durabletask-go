@@ -403,7 +403,7 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 		return callErr
 	})
 	if err != nil {
-		if isWorkItemGone(err) {
+		if w.assumeWorkItemGone(err) {
 			w.logger.Warnf("%s: orchestration work item was no longer available before completion", request.InstanceId)
 			return workItemOwnershipLost
 		}
@@ -668,7 +668,7 @@ func (w *TaskHubGrpcWorker) processActivity(
 		return callErr
 	})
 	if err != nil {
-		if isWorkItemGone(err) {
+		if w.assumeWorkItemGone(err) {
 			w.logger.Warnf(
 				"%s/%s#%d: activity work item was no longer available before completion",
 				request.OrchestrationInstance.InstanceId,
@@ -842,7 +842,7 @@ func (w *TaskHubGrpcWorker) completeEntityBatchResult(
 		return callErr
 	})
 	if err != nil {
-		if isWorkItemGone(err) {
+		if w.assumeWorkItemGone(err) {
 			w.logger.Warnf("%s: entity work item was no longer available before completion", instanceID)
 			return workItemOwnershipLost
 		}
@@ -957,7 +957,7 @@ func (w *TaskHubGrpcWorker) abandon(ctx context.Context, kind, token string, act
 		return workItemUnsettled
 	}
 	err := w.executeRPCWithRetry(ctx, "abandon "+kind+" task", action)
-	if isWorkItemGone(err) {
+	if w.assumeWorkItemGone(err) {
 		w.logger.Warnf("%s work item was no longer available before abandonment", kind)
 		return workItemOwnershipLost
 	} else if err != nil {
@@ -1024,6 +1024,9 @@ func isTransientWorkerRPCError(err error) bool {
 	return isTransientWorkerGRPCStatus(grpcStatus)
 }
 
-func isWorkItemGone(err error) bool {
-	return status.Code(err) == codes.NotFound
+// Without stream recovery, preserve the existing terminal handling. With
+// recovery, NotFound can also precede the backend's token lookup: attempt
+// abandonment after a completion error and drain only if it is unconfirmed.
+func (w *TaskHubGrpcWorker) assumeWorkItemGone(err error) bool {
+	return !w.options.recoverUnsettled && status.Code(err) == codes.NotFound
 }

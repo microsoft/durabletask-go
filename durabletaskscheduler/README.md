@@ -224,8 +224,8 @@ worker, err = durabletaskscheduler.NewWorker(options, registry, logger,
 The worker still has one identity, executor, Hello handshake, and GetWorkItems
 stream per generation. Only the three completion RPCs and three abandon RPCs
 are round-robin routed to the additional connections; all other calls, including
-streamed history, stay on intake. Execution limits, retry policies, terminal
-NotFound handling, and large-payload processing do not change.
+streamed history, stay on intake. Transport isolation does not change execution
+limits, retry policies, or large-payload processing.
 
 Every DTS connection uses the same prepared options, credential, worker ID,
 TLS, token audience, metadata, interceptors, and message limits. DTS connections
@@ -280,8 +280,14 @@ later settlement failure does not start a drain. Disconnect releases
 outstanding leases for redelivery without canceling handlers. A long-running
 activity may overlap its retry, but both count against the same worker-wide
 activity limit, even when they belong to different stream generations.
-Successful abandonment and `NotFound` (ownership already lost) do not trigger
-recovery. Generic gRPC workers can opt in with
+An acknowledged abandonment leaves intake open. A completion `NotFound` can
+mean a stale token, but the call can also be rejected before the backend checks
+the delivery. With recovery enabled, the worker attempts abandonment rather
+than assuming the lease was released. If abandonment also returns `NotFound`,
+the worker drains and reconnects. Neither RPC retries `NotFound` on the same
+delivery. If the error persists, check the task hub and the worker identity's
+access. Without recovery, `NotFound` retains its existing terminal behavior.
+Generic gRPC workers can opt in with
 `client.WithWorkerReconnectOnUnconfirmedAbandonment(true)` only if their backend
 releases deliveries on disconnect and rejects stale completion tokens.
 
@@ -291,6 +297,16 @@ its own stream; another worker of either version can receive the redelivery.
 An older worker can still hold an unsettled delivery until its stream ends.
 During a rolling restart, graceful shutdown takes precedence over the 30-second
 recovery timer. Activities with external side effects should be idempotent.
+
+Even on a healthy stream, a completion can fail the same way on every delivery.
+For example, if an activity result or entity batch is too large to send, the
+worker can abandon the delivery successfully and DTS can dispatch it again.
+The RPC retry limit applies to one delivery, not to how many times the work
+can execute. Reconnecting or increasing retries won't make the result smaller.
+Look for repeated completion errors for the same logical work; reduce the
+result size or configure large-payload externalization for size errors. For
+external writes, use an idempotency key stable across deliveries, not the
+completion token. See [the oversized-completion issue](https://github.com/microsoft/durabletask-go/issues/202).
 
 Reconnect and RPC retry delays stay within `[baseDelay, maxDelay]`. Repeated
 settlement reconnects back off until a completion or abandonment succeeds;
