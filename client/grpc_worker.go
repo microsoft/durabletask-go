@@ -23,7 +23,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -1352,7 +1351,7 @@ func (w *TaskHubGrpcWorker) connect(ctx context.Context) (*grpcWorkerConnection,
 		stream:       stream,
 		cancelStream: cancelStream,
 		closer:       closer,
-		affinity:     &workerAffinity{header: func() (metadata.MD, error) { return stream.Header() }},
+		affinity:     &workerAffinity{stream: stream},
 	}
 	if w.options.recoverUnsettled {
 		connection.recoveryRequested = make(chan struct{})

@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
@@ -195,15 +196,23 @@ func (c *completionTestCloser) Close() error {
 
 type completionTestHarness struct {
 	listener *bufconn.Listener
-	mu       sync.Mutex
-	closers  []*completionTestCloser
-	stats    *completionTestStats
+	// creds secures the harness connections; it defaults to plaintext.
+	creds credentials.TransportCredentials
+	// completionTarget, when set, replaces the target of every connection
+	// after the first one (the intake).
+	completionTarget string
+	// wrapCompletions, when set, wraps every connection after the first one.
+	wrapCompletions func(grpc.ClientConnInterface) grpc.ClientConnInterface
+	mu              sync.Mutex
+	closers         []*completionTestCloser
+	stats           *completionTestStats
 }
 
 func newCompletionTestHarness(t *testing.T, server protos.TaskHubSidecarServiceServer, options ...grpc.ServerOption) *completionTestHarness {
 	t.Helper()
 	harness := &completionTestHarness{
 		listener: bufconn.Listen(1024 * 1024),
+		creds:    insecure.NewCredentials(),
 		stats:    &completionTestStats{begin: make(chan struct{}, 2048)},
 	}
 	grpcServer := grpc.NewServer(append([]grpc.ServerOption{grpc.MaxConcurrentStreams(100)}, options...)...)
@@ -232,8 +241,12 @@ func (h *completionTestHarness) factory(context.Context) (grpc.ClientConnInterfa
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	id := strconv.Itoa(len(h.closers))
-	connection, err := grpc.NewClient("passthrough:///completion-test",
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	target := "passthrough:///completion-test"
+	if h.completionTarget != "" && len(h.closers) > 0 {
+		target = h.completionTarget
+	}
+	connection, err := grpc.NewClient(target,
+		grpc.WithTransportCredentials(h.creds),
 		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return h.listener.Dial() }),
 		grpc.WithStatsHandler(h.stats),
 		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, request, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
@@ -247,8 +260,12 @@ func (h *completionTestHarness) factory(context.Context) (grpc.ClientConnInterfa
 		return nil, nil, err
 	}
 	closer := &completionTestCloser{connection: connection, closed: make(chan struct{})}
+	var result grpc.ClientConnInterface = connection
+	if h.wrapCompletions != nil && len(h.closers) > 0 {
+		result = h.wrapCompletions(connection)
+	}
 	h.closers = append(h.closers, closer)
-	return connection, closer, nil
+	return result, closer, nil
 }
 
 func (h *completionTestHarness) connections() []*completionTestCloser {

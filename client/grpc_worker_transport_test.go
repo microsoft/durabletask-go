@@ -227,6 +227,8 @@ func (s *replayStream) Recv() (*protos.WorkItem, error) {
 
 func (*replayStream) Header() (metadata.MD, error) { return nil, nil }
 
+func (*replayStream) Context() context.Context { return context.Background() }
+
 // replaySchedulerClient hands out a fresh replayStream per stream generation.
 type replaySchedulerClient struct {
 	*fakeSchedulerClient
@@ -385,6 +387,8 @@ func (s *racingStream) Recv() (*protos.WorkItem, error) {
 }
 
 func (*racingStream) Header() (metadata.MD, error) { return nil, nil }
+
+func (s *racingStream) Context() context.Context { return s.ctx }
 
 type racingSchedulerClient struct {
 	*fakeSchedulerClient

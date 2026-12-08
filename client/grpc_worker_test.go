@@ -50,6 +50,8 @@ func (s *fakeWorkItemsStream) Recv() (*protos.WorkItem, error) {
 
 func (*fakeWorkItemsStream) Header() (metadata.MD, error) { return nil, nil }
 
+func (s *fakeWorkItemsStream) Context() context.Context { return s.ctx }
+
 type fakeHistoryStream struct {
 	protos.TaskHubSidecarService_StreamInstanceHistoryClient
 	ctx    context.Context

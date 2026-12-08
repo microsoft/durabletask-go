@@ -2,6 +2,13 @@ package client
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,10 +18,64 @@ import (
 	"github.com/microsoft/durabletask-go/internal/helpers"
 	"github.com/microsoft/durabletask-go/internal/protos"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
+
+// newAffinityTLSHarness serves the test server over TLS with a throwaway
+// self-signed certificate, so that streams count as protected.
+func newAffinityTLSHarness(t *testing.T, server protos.TaskHubSidecarServiceServer) *completionTestHarness {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		DNSNames:              []string{"localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	certificate, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(certificate)
+	serverCreds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+	harness := newCompletionTestHarness(t, server, grpc.Creds(serverCreds))
+	harness.creds = credentials.NewTLS(&tls.Config{RootCAs: roots, ServerName: "localhost"})
+	return harness
+}
+
+// affinityTestStream is the stream surface that workerAffinity reads.
+type affinityTestStream struct {
+	ctx    context.Context
+	header func() (metadata.MD, error)
+}
+
+func (s affinityTestStream) Header() (metadata.MD, error) { return s.header() }
+func (s affinityTestStream) Context() context.Context     { return s.ctx }
+
+func tlsPeerContext() context.Context {
+	return peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{}})
+}
+
+func outgoingAffinityHeader(ctx context.Context) (string, bool) {
+	header, ok := ctx.Value(affinityHeaderKey{}).(string)
+	return header, ok
+}
+
+// wrappedConn is a transport that is not a *grpc.ClientConn, as a caller
+// supplied wrapper would be.
+type wrappedConn struct{ grpc.ClientConnInterface }
 
 // affinityTestServer sets the configured Set-Cookie values in the initial
 // headers of the nth GetWorkItems stream and records the Cookie metadata of
@@ -104,7 +165,7 @@ func TestWorkerAffinityCookiesAccompanyEveryRPCForStreamWork(t *testing.T) {
 		}
 		return nil
 	}
-	harness := newCompletionTestHarness(t, server)
+	harness := newAffinityTLSHarness(t, server)
 	startCompletionTestWorker(t, harness, 3, 1000)
 	stream := awaitCompletionTest(t, server.streams)
 	want := []string{"test-affinity=abc123; test-region=east"}
@@ -142,7 +203,7 @@ func TestWorkerAffinityWithoutApplicableCookiesSendsNoCookie(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := newAffinityTestServer(setCookies)
-			harness := newCompletionTestHarness(t, server)
+			harness := newAffinityTLSHarness(t, server)
 			startCompletionTestWorker(t, harness, 3, 1000)
 			stream := awaitCompletionTest(t, server.streams)
 
@@ -184,7 +245,7 @@ func TestWorkerAffinityCookiesStayWithTheirStreamGeneration(t *testing.T) {
 				}
 				return status.Error(codes.InvalidArgument, "test rejected completion")
 			}
-			harness := newCompletionTestHarness(t, server)
+			harness := newAffinityTLSHarness(t, server)
 			startCompletionTestWorker(t, harness, 3, 1000)
 			first := awaitCompletionTest(t, server.streams)
 
@@ -213,30 +274,51 @@ func TestWorkerAffinityCookiesStayWithTheirStreamGeneration(t *testing.T) {
 }
 
 func TestWorkerAffinityDoesNotReadHeadersUntilCapture(t *testing.T) {
-	affinity := &workerAffinity{header: func() (metadata.MD, error) {
+	affinity := &workerAffinity{stream: affinityTestStream{ctx: tlsPeerContext(), header: func() (metadata.MD, error) {
 		t.Error("headers were read before a message was received")
 		return nil, nil
-	}}
+	}}}
 	ctx := context.Background()
 	require.Equal(t, ctx, affinity.outgoing(ctx))
 	require.Equal(t, ctx, (*workerAffinity)(nil).outgoing(ctx))
-	(*workerAffinity)(nil).capture()
 }
 
 func TestWorkerAffinityCapturesOnlyInitialHeaders(t *testing.T) {
 	var reads atomic.Int32
 	headers := metadata.Pairs("set-cookie", "test-affinity=first")
-	affinity := &workerAffinity{header: func() (metadata.MD, error) {
+	affinity := &workerAffinity{stream: affinityTestStream{ctx: tlsPeerContext(), header: func() (metadata.MD, error) {
 		reads.Add(1)
 		return headers, nil
-	}}
+	}}}
 	affinity.capture()
 	headers = metadata.Pairs("set-cookie", "test-affinity=second")
 	affinity.capture()
 	require.EqualValues(t, 1, reads.Load())
-	md, _ := metadata.FromOutgoingContext(affinity.outgoing(context.Background()))
-	require.Equal(t, []string{"test-affinity=first"}, md.Get("cookie"))
+	header, ok := outgoingAffinityHeader(affinity.outgoing(context.Background()))
+	require.True(t, ok)
+	require.Equal(t, "test-affinity=first", header)
 }
+
+func TestWorkerAffinityIgnoresStreamsWithoutTLS(t *testing.T) {
+	for name, ctx := range map[string]context.Context{
+		"no peer":            context.Background(),
+		"peer without auth":  peer.NewContext(context.Background(), &peer.Peer{}),
+		"non-TLS credential": peer.NewContext(context.Background(), &peer.Peer{AuthInfo: nonTLSAuthInfo{}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			affinity := &workerAffinity{stream: affinityTestStream{ctx: ctx, header: func() (metadata.MD, error) {
+				return metadata.Pairs("set-cookie", "test-affinity=abc123"), nil
+			}}}
+			affinity.capture()
+			outgoing := context.Background()
+			require.Equal(t, outgoing, affinity.outgoing(outgoing))
+		})
+	}
+}
+
+type nonTLSAuthInfo struct{}
+
+func (nonTLSAuthInfo) AuthType() string { return "test" }
 
 func TestWorkerAffinityOutgoingSkipsCookiesThatExpired(t *testing.T) {
 	affinity := &workerAffinity{}
@@ -246,13 +328,59 @@ func TestWorkerAffinityOutgoingSkipsCookiesThatExpired(t *testing.T) {
 		{pair: "test-region=c"},
 	}
 	affinity.cookies.Store(&cookies)
-	md, _ := metadata.FromOutgoingContext(affinity.outgoing(context.Background()))
-	require.Equal(t, []string{"test-affinity=b; test-region=c"}, md.Get("cookie"))
+	header, _ := outgoingAffinityHeader(affinity.outgoing(context.Background()))
+	require.Equal(t, "test-affinity=b; test-region=c", header)
 
 	cookies = []affinityCookie{{pair: "test-session=a", expires: time.Now().Add(-time.Second)}}
 	affinity.cookies.Store(&cookies)
-	_, ok := metadata.FromOutgoingContext(affinity.outgoing(context.Background()))
+	_, ok := outgoingAffinityHeader(affinity.outgoing(context.Background()))
 	require.False(t, ok)
+}
+
+// A service can only direct affinity cookies to connections that are verifiably
+// the endpoint that set them, over TLS.
+func TestWorkerAffinityIsNotSentOverPlaintext(t *testing.T) {
+	server := newAffinityTestServer([]string{"test-affinity=abc123"})
+	harness := newCompletionTestHarness(t, server)
+	startCompletionTestWorker(t, harness, 3, 1000)
+	stream := awaitCompletionTest(t, server.streams)
+
+	stream.commands <- completionTestActivity("activity")
+	stream.commands <- affinityTestOrchestration("orchestration")
+	for _, call := range awaitAffinityCalls(t, server, 3) {
+		require.Empty(t, call.cookies, call.method)
+	}
+}
+
+func TestWorkerAffinityIsNotSentToOtherEndpoints(t *testing.T) {
+	for name, configure := range map[string]func(*completionTestHarness){
+		"different target": func(h *completionTestHarness) { h.completionTarget = "passthrough:///other-endpoint" },
+		"wrapped transport": func(h *completionTestHarness) {
+			h.wrapCompletions = func(cc grpc.ClientConnInterface) grpc.ClientConnInterface { return &wrappedConn{cc} }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newAffinityTestServer([]string{"test-affinity=abc123"})
+			harness := newAffinityTLSHarness(t, server)
+			configure(harness)
+			startCompletionTestWorker(t, harness, 3, 1000)
+			stream := awaitCompletionTest(t, server.streams)
+
+			stream.commands <- completionTestActivity("activity")
+			stream.commands <- affinityTestOrchestration("orchestration")
+			sawIntakeCall := false
+			for _, call := range awaitAffinityCalls(t, server, 3) {
+				if call.method == protos.TaskHubSidecarService_StreamInstanceHistory_FullMethodName {
+					// The history stream uses the intake connection that set the cookie.
+					sawIntakeCall = true
+					require.Equal(t, []string{"test-affinity=abc123"}, call.cookies, call.method)
+					continue
+				}
+				require.Empty(t, call.cookies, call.method)
+			}
+			require.True(t, sawIntakeCall)
+		})
+	}
 }
 
 func TestParseAffinityCookies(t *testing.T) {
@@ -296,6 +424,9 @@ func TestParseAffinityCookies(t *testing.T) {
 		{"future expiry", []string{"test-a=1; Expires=Fri, 02 Jan 2032 15:04:05 GMT"}, []string{"test-a=1"}},
 		{"count is capped", many, wantMany},
 		{"oversized cookie is skipped", []string{"test-big=" + strings.Repeat("x", maxAffinityCookieBytes), "test-a=1"}, []string{"test-a=1"}},
+		{"oversized replacement keeps the existing cookie", []string{"test-a=1", "test-b=2", "test-a=" + strings.Repeat("x", maxAffinityCookieBytes)}, []string{"test-a=1", "test-b=2"}},
+		{"replacement at the count cap succeeds", append(append([]string(nil), wantMany...), "test-a=9"), append(append([]string(nil), wantMany[1:]...), "test-a=9")},
+		{"deletion after an oversized replacement still deletes", []string{"test-a=1", "test-a=" + strings.Repeat("x", maxAffinityCookieBytes), "test-a=; Max-Age=0"}, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

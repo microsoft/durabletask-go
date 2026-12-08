@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/durabletask-go/internal/protos"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -144,11 +145,35 @@ func (c *workerCompletionTransport) Invoke(
 	opts ...grpc.CallOption,
 ) error {
 	connection := c.intake
+	sendAffinity := true
 	if isWorkerCompletionMethod(method) {
 		index := (c.next.Add(1) - 1) % uint64(len(c.completions))
 		connection = c.completions[index]
+		sendAffinity = c.sameEndpointAsIntake(connection)
+	}
+	if sendAffinity {
+		ctx = withAffinityMetadata(ctx)
 	}
 	return connection.Invoke(ctx, method, args, reply, opts...)
+}
+
+// sameEndpointAsIntake reports whether connection is verifiably a connection to
+// the target of the intake. Only worker-owned gRPC client connections can be
+// verified; any other transport is treated as a different endpoint.
+func (c *workerCompletionTransport) sameEndpointAsIntake(connection grpc.ClientConnInterface) bool {
+	intake, ok := c.intake.(*grpc.ClientConn)
+	other, otherOK := connection.(*grpc.ClientConn)
+	return ok && otherOK && (intake == other || intake.CanonicalTarget() == other.CanonicalTarget())
+}
+
+// withAffinityMetadata turns the routing cookies that workerAffinity.outgoing
+// put on ctx into a Cookie header. Call it only for a connection that reaches
+// the endpoint that set them.
+func withAffinityMetadata(ctx context.Context) context.Context {
+	if header, ok := ctx.Value(affinityHeaderKey{}).(string); ok && header != "" {
+		return metadata.AppendToOutgoingContext(ctx, "cookie", header)
+	}
+	return ctx
 }
 
 func isWorkerCompletionMethod(method string) bool {
@@ -171,7 +196,7 @@ func (c *workerCompletionTransport) NewStream(
 	method string,
 	opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
-	return c.intake.NewStream(ctx, desc, method, opts...)
+	return c.intake.NewStream(withAffinityMetadata(ctx), desc, method, opts...)
 }
 
 func (c *workerCompletionTransport) Close() error {
