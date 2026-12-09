@@ -61,6 +61,7 @@ type cookieTestServer struct {
 	hellos           atomic.Int32
 	attempts         atomic.Int32
 	instanceAttempts atomic.Int32
+	serverName       atomic.Value
 }
 
 func (s *cookieTestServer) record(ctx context.Context, method string) metadata.MD {
@@ -172,7 +173,12 @@ func TestSchedulerCookieTransports(t *testing.T) {
 		server := &cookieTestServer{observed: make(chan cookieObservation, 64), disconnect: make(chan struct{})}
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
-		grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConfig)))
+		serverTLS := tlsConfig.Clone()
+		serverTLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			server.serverName.Store(hello.ServerName)
+			return nil, nil
+		}
+		grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
 		protos.RegisterTaskHubSidecarServiceServer(grpcServer, server)
 		done := make(chan struct{})
 		go func() {
@@ -274,6 +280,52 @@ func TestSchedulerCookieTransports(t *testing.T) {
 			observation = nextCookieObservation(t, ctx, server, "GetInstance")
 			require.Equal(t, fmt.Sprintf("hello%d", i*2+1), cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-route"],
 				"an alternate authority must not overwrite SDK cookies")
+		}
+	})
+
+	t.Run("authority keeps only an explicit port", func(t *testing.T) {
+		for _, tt := range []struct{ endpoint, authority, serverName string }{
+			{"https://example.com", "example.com", "example.com"},
+			{"https://example.com:8443", "example.com:8443", "example.com"},
+			{"https://[::1]", "[::1]", ""},
+			{"https://[::1]:8443", "[::1]:8443", ""},
+		} {
+			t.Run(tt.endpoint, func(t *testing.T) {
+				server, options, ctx := newServer(t)
+				address := strings.TrimPrefix(options.EndpointAddress, "https://")
+				options.EndpointAddress = tt.endpoint
+				options.dialer = func(ctx context.Context, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+				}
+				c, err := NewClient(ctx, options, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+				require.Equal(t, []string{tt.authority}, nextCookieObservation(t, ctx, server, "Hello").md.Get(":authority"))
+				require.Equal(t, tt.serverName, server.serverName.Load(), "IP literals are not sent as SNI")
+				_, err = protos.NewTaskHubSidecarServiceClient(c.connection).GetInstance(ctx, &protos.GetInstanceRequest{})
+				require.NoError(t, err)
+				observation := nextCookieObservation(t, ctx, server, "GetInstance")
+				require.Equal(t, []string{tt.authority}, observation.md.Get(":authority"))
+				require.Equal(t, "hello1", cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-route"],
+					"the authority must still match the cookie origin")
+			})
+		}
+	})
+
+	t.Run("authority host is verified", func(t *testing.T) {
+		for _, endpoint := range []string{"https://wrong.example", "https://wrong.example:8443"} {
+			t.Run(endpoint, func(t *testing.T) {
+				server, options, ctx := newServer(t)
+				address := strings.TrimPrefix(options.EndpointAddress, "https://")
+				options.EndpointAddress = endpoint
+				options.dialer = func(ctx context.Context, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+				}
+				_, err := NewClient(ctx, options, nil)
+				require.ErrorContains(t, err, "not wrong.example")
+				require.Equal(t, "wrong.example", server.serverName.Load())
+				require.Empty(t, server.observed, "an unverified server must not receive calls")
+			})
 		}
 	})
 
@@ -541,6 +593,31 @@ func TestSchedulerCookieCredentialsRequireTLS(t *testing.T) {
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
 	require.Zero(t, calls.Load(), "secure credentials must not be evaluated on plaintext")
 	require.Empty(t, server.observed, "insecure calls must not reach the server")
+}
+
+// Plaintext cookie origins match the audience gRPC derives from host:80.
+func TestSchedulerPlaintextAuthorityKeepsTargetPort(t *testing.T) {
+	for _, tt := range []struct{ endpoint, authority string }{
+		{"http://example.com", "example.com:80"},
+		{"http://example.com:8080", "example.com:8080"},
+		{"http://[::1]", "[::1]:80"},
+		{"http://[::1]:8080", "[::1]:8080"},
+	} {
+		t.Run(tt.endpoint, func(t *testing.T) {
+			server := &cookieTestServer{observed: make(chan cookieObservation, 4)}
+			listener, stop := startBufconnServer(t, server)
+			t.Cleanup(stop)
+			options, err := NewOptionsFromConnectionString("Endpoint=" + tt.endpoint + ";TaskHub=default;Authentication=None")
+			require.NoError(t, err)
+			options.dialer = bufconnDialer(listener)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c, err := NewClient(ctx, options, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			require.Equal(t, []string{tt.authority}, nextCookieObservation(t, ctx, server, "Hello").md.Get(":authority"))
+		})
+	}
 }
 
 // Client embeds *TaskHubGrpcClient: its value method set included the listener

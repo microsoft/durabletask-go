@@ -518,22 +518,32 @@ func connect(
 
 	var transportCredentials credentials.TransportCredentials
 	if endpoint.Scheme == "https" {
-		transportCredentials = credentials.NewTLS(&tls.Config{
-			MinVersion: tls.VersionTLS12,
-		})
+		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+		if endpoint.Port() == "" {
+			// gRPC uses ServerName as the port-less :authority used before cookies.
+			// Brackets keep an IPv6 authority valid; TLS verification accepts them.
+			tlsConfig.ServerName = endpoint.Hostname()
+			if strings.Contains(tlsConfig.ServerName, ":") {
+				tlsConfig.ServerName = "[" + tlsConfig.ServerName + "]"
+			}
+		}
+		transportCredentials = credentials.NewTLS(tlsConfig)
 	} else {
 		transportCredentials = insecure.NewCredentials()
 	}
 
 	dialOptions := []grpc.DialOption{
-		// gRPC derives TLS hostname verification from this authority. Setting
-		// tls.Config.ServerName instead would discard a non-default port.
-		grpc.WithAuthority(host),
 		grpc.WithTransportCredentials(transportCredentials),
 		grpc.WithPerRPCCredentials(newPerRPCCredentials(options, role, workerID)),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(options.MaxReceiveMessageSize),
 		),
+	}
+	if endpoint.Port() != "" {
+		// Keep an explicit port in :authority, from which gRPC derives credential
+		// and cookie audiences and TLS hostname verification. A TLS ServerName
+		// cannot carry the port, and gRPC rejects one that differs from this.
+		dialOptions = append(dialOptions, grpc.WithAuthority(endpoint.Host))
 	}
 	if options.MaxSendMessageSize > 0 {
 		dialOptions = append(dialOptions, grpc.WithDefaultCallOptions(
