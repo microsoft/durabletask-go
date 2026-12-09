@@ -43,22 +43,24 @@ type cookieObservation struct {
 	md     metadata.MD
 }
 
-type cookieCallCredentials struct{}
+type cookieCallCredentials func(context.Context, ...string) (map[string]string, error)
 
-func (cookieCallCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return map[string]string{"cookie": "caller-credential=present", "test-credential": "preserved"}, nil
+func (c cookieCallCredentials) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
+	return c(ctx, uri...)
 }
 
 func (cookieCallCredentials) RequireTransportSecurity() bool { return true }
 
 type cookieTestServer struct {
 	protos.UnimplementedTaskHubSidecarServiceServer
-	observed   chan cookieObservation
-	helloGate  chan struct{}
-	disconnect chan struct{}
-	silent     bool
-	hellos     atomic.Int32
-	attempts   atomic.Int32
+	observed         chan cookieObservation
+	helloGate        chan struct{}
+	disconnect       chan struct{}
+	silent           bool
+	retryInstance    bool
+	hellos           atomic.Int32
+	attempts         atomic.Int32
+	instanceAttempts atomic.Int32
 }
 
 func (s *cookieTestServer) record(ctx context.Context, method string) metadata.MD {
@@ -131,6 +133,15 @@ func (s *cookieTestServer) CompleteActivityTask(ctx context.Context, _ *protos.A
 
 func (s *cookieTestServer) GetInstance(ctx context.Context, _ *protos.GetInstanceRequest) (*protos.GetInstanceResponse, error) {
 	s.record(ctx, "GetInstance")
+	if s.retryInstance && s.instanceAttempts.Add(1) == 1 {
+		if err := grpc.SetTrailer(ctx, metadata.Pairs(
+			"set-cookie", "test-route=retry; Path=/; Secure",
+			"set-cookie", "test-client=retry; Path=/; Secure",
+		)); err != nil {
+			return nil, err
+		}
+		return nil, status.Error(codes.Unavailable, "test credential retry")
+	}
 	return &protos.GetInstanceResponse{}, nil
 }
 
@@ -221,9 +232,10 @@ func TestSchedulerCookieTransports(t *testing.T) {
 				peers[completion.peer], allPeers[completion.peer] = true, true
 				cookies := cookieValues(strings.Join(completion.md.Get("cookie"), "; "))
 				wantRoute := fmt.Sprintf("hello%d", generation+1)
-				if attempt == 1 {
+				switch attempt {
+				case 1:
 					wantRoute = fmt.Sprintf("header%d", generation*3+1)
-				} else if attempt == 2 {
+				case 2:
 					wantRoute = fmt.Sprintf("trailer%d", generation*3+2)
 				}
 				require.Equal(t, wantRoute, cookies["test-route"])
@@ -250,7 +262,10 @@ func TestSchedulerCookieTransports(t *testing.T) {
 			require.NoError(t, err)
 			observation := nextCookieObservation(t, ctx, server, "GetInstance")
 			require.Equal(t, fmt.Sprintf("client%d", i*2+1), cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-client"])
-			_, err = rpc.Hello(ctx, &emptypb.Empty{}, grpc.CallAuthority("127.0.0.1:1"))
+			_, err = rpc.Hello(ctx, &emptypb.Empty{}, grpc.CallAuthority("127.0.0.1:1"),
+				grpc.PerRPCCredentials(cookieCallCredentials(func(context.Context, ...string) (map[string]string, error) {
+					return nil, nil
+				})))
 			require.NoError(t, err)
 			foreign := nextCookieObservation(t, ctx, server, "Hello")
 			require.Empty(t, foreign.md.Get("cookie"), "an alternate authority must not receive SDK cookies")
@@ -260,6 +275,140 @@ func TestSchedulerCookieTransports(t *testing.T) {
 			require.Equal(t, fmt.Sprintf("hello%d", i*2+1), cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-route"],
 				"an alternate authority must not overwrite SDK cookies")
 		}
+	})
+
+	t.Run("per-call credential cookie precedence", func(t *testing.T) {
+		for _, tt := range []struct {
+			name, method string
+			interceptor  bool
+		}{
+			{"unary", "GetInstance", false},
+			{"stream", "GetWorkItems", false},
+			{"unary interceptor", "GetInstance", true},
+			{"stream interceptor", "GetWorkItems", true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				server, options, ctx := newServer(t)
+				supplied := map[string]string{
+					"Cookie": "test-route=credential; caller-only=present", "test-credential": "preserved",
+				}
+				var calls atomic.Int32
+				callCredentials := cookieCallCredentials(func(ctx context.Context, uri ...string) (map[string]string, error) {
+					calls.Add(1)
+					info, ok := credentials.RequestInfoFromContext(ctx)
+					if !ok || info.Method != "/TaskHubSidecarService/"+tt.method ||
+						len(uri) != 1 || uri[0] != options.EndpointAddress+"/TaskHubSidecarService" {
+						return nil, fmt.Errorf("credentials must run with the actual transport context and audience")
+					}
+					return supplied, nil
+				})
+				callOptions := []grpc.CallOption{grpc.PerRPCCredentials(callCredentials)}
+				if tt.interceptor {
+					options.UnaryInterceptors = []grpc.UnaryClientInterceptor{
+						func(ctx context.Context, method string, request, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+							if method == "/TaskHubSidecarService/"+tt.method {
+								opts = append(opts, &grpc.PerRPCCredsCallOption{Creds: callCredentials})
+							}
+							return invoker(ctx, method, request, reply, cc, opts...)
+						},
+					}
+					options.StreamInterceptors = []grpc.StreamClientInterceptor{
+						func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+							return streamer(ctx, desc, cc, method, append(opts, grpc.PerRPCCredentials(callCredentials))...)
+						},
+					}
+					callOptions = nil
+				}
+				c, err := NewClient(ctx, options, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+				nextCookieObservation(t, ctx, server, "Hello")
+				rpc := protos.NewTaskHubSidecarServiceClient(c.connection)
+				callCtx, cancel := context.WithCancel(metadata.AppendToOutgoingContext(ctx, "cookie", "context-only=preserved"))
+				defer cancel()
+				if tt.method == "GetInstance" {
+					_, err = rpc.GetInstance(callCtx, &protos.GetInstanceRequest{}, callOptions...)
+				} else {
+					stream, streamErr := rpc.GetWorkItems(callCtx, &protos.GetWorkItemsRequest{}, callOptions...)
+					require.NoError(t, streamErr)
+					_, err = stream.Recv()
+				}
+				require.NoError(t, err)
+				observation := nextCookieObservation(t, ctx, server, tt.method)
+				header := strings.Join(observation.md.Get("cookie"), "; ")
+				require.Equal(t, 1, strings.Count(header, "test-route="), "the jar must not duplicate the caller's cookie")
+				require.Equal(t, map[string]string{
+					"test-route": "credential", "test-client": "client1", "caller-only": "present", "context-only": "preserved",
+				}, cookieValues(header))
+				require.Equal(t, []string{"preserved"}, observation.md.Get("test-credential"))
+				require.Equal(t, []string{"Bearer token"}, observation.md.Get("authorization"))
+				require.EqualValues(t, 1, calls.Load(), "credentials must run once per attempt")
+				require.Equal(t, map[string]string{
+					"Cookie": "test-route=credential; caller-only=present", "test-credential": "preserved",
+				}, supplied, "the caller's metadata map must not be modified")
+			})
+		}
+	})
+
+	t.Run("per-call credentials on retry", func(t *testing.T) {
+		server, options, ctx := newServer(t)
+		server.retryInstance = true
+		c, err := NewClient(ctx, options, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		nextCookieObservation(t, ctx, server, "Hello")
+		rpc := protos.NewTaskHubSidecarServiceClient(c.connection)
+		var calls atomic.Int32
+		callCredentials := cookieCallCredentials(func(context.Context, ...string) (map[string]string, error) {
+			return map[string]string{"cookie": fmt.Sprintf("test-route=credential%d", calls.Add(1))}, nil
+		})
+		_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{}, grpc.PerRPCCredentials(callCredentials))
+		require.NoError(t, err)
+		require.EqualValues(t, 2, calls.Load(), "credentials must run exactly once on each retry attempt")
+		for i, clientCookie := range []string{"client1", "retry"} {
+			observation := nextCookieObservation(t, ctx, server, "GetInstance")
+			header := strings.Join(observation.md.Get("cookie"), "; ")
+			require.Equal(t, 1, strings.Count(header, "test-route="))
+			require.Equal(t, map[string]string{
+				"test-route": fmt.Sprintf("credential%d", i+1), "test-client": clientCookie,
+			}, cookieValues(header))
+		}
+		_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{})
+		require.NoError(t, err)
+		observation := nextCookieObservation(t, ctx, server, "GetInstance")
+		require.Equal(t, "retry", cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-route"],
+			"the jar must still receive response cookies when caller credentials override it")
+	})
+
+	t.Run("credential errors and last option", func(t *testing.T) {
+		server, options, ctx := newServer(t)
+		c, err := NewClient(ctx, options, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		nextCookieObservation(t, ctx, server, "Hello")
+		rpc := protos.NewTaskHubSidecarServiceClient(c.connection)
+		var calls atomic.Int32
+		failing := grpc.PerRPCCredentials(cookieCallCredentials(func(context.Context, ...string) (map[string]string, error) {
+			calls.Add(1)
+			return nil, status.Error(codes.Unauthenticated, "caller credential failure")
+		}))
+		_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{}, failing)
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		require.Equal(t, "caller credential failure", status.Convert(err).Message())
+		require.Empty(t, server.observed, "failed credentials must prevent the RPC")
+		for _, last := range []grpc.CallOption{
+			grpc.PerRPCCredentials(nil),
+			grpc.PerRPCCredentials(cookieCallCredentials(func(context.Context, ...string) (map[string]string, error) {
+				return nil, nil
+			})),
+		} {
+			_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{}, failing, last)
+			require.NoError(t, err)
+			observation := nextCookieObservation(t, ctx, server, "GetInstance")
+			cookies := cookieValues(strings.Join(observation.md.Get("cookie"), "; "))
+			require.Equal(t, map[string]string{"test-route": "hello1", "test-client": "client1"}, cookies)
+		}
+		require.EqualValues(t, 1, calls.Load(), "only the last credential option may run")
 	})
 
 	t.Run("caller metadata and custom transports", func(t *testing.T) {
@@ -278,6 +427,14 @@ func TestSchedulerCookieTransports(t *testing.T) {
 				return invoker(ctx, method, request, reply, cc, opts...)
 			},
 		}
+		options.StreamInterceptors = []grpc.StreamClientInterceptor{
+			func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				if ctx.Value(redirectKey{}) == true {
+					cc = custom
+				}
+				return streamer(ctx, desc, cc, method, opts...)
+			},
+		}
 		c, err := NewClient(ctx, options, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
@@ -285,7 +442,10 @@ func TestSchedulerCookieTransports(t *testing.T) {
 		rpc := protos.NewTaskHubSidecarServiceClient(c.connection)
 		explicit := metadata.Pairs("cookie", "test-route=caller; caller-only=present", "test-metadata", "preserved")
 		callCtx := metadata.NewOutgoingContext(ctx, explicit)
-		_, err = rpc.GetInstance(callCtx, &protos.GetInstanceRequest{}, grpc.PerRPCCredentials(cookieCallCredentials{}))
+		callCredentials := cookieCallCredentials(func(context.Context, ...string) (map[string]string, error) {
+			return map[string]string{"cookie": "caller-credential=present", "test-credential": "preserved"}, nil
+		})
+		_, err = rpc.GetInstance(callCtx, &protos.GetInstanceRequest{}, grpc.PerRPCCredentials(callCredentials))
 		require.NoError(t, err)
 		observation := nextCookieObservation(t, ctx, server, "GetInstance")
 		require.Equal(t, map[string]string{
@@ -298,15 +458,44 @@ func TestSchedulerCookieTransports(t *testing.T) {
 		}
 		require.Equal(t, []string{"Bearer token"}, observation.md.Get("authorization"))
 		require.Equal(t, []string{"test-route=caller; caller-only=present"}, explicit.Get("cookie"))
-		_, err = rpc.Hello(context.WithValue(ctx, redirectKey{}, true), &emptypb.Empty{})
+		customCtx, cancel := context.WithCancel(context.WithValue(ctx, redirectKey{}, true))
+		defer cancel()
+		_, err = rpc.Hello(customCtx, &emptypb.Empty{}, grpc.PerRPCCredentials(callCredentials))
 		require.NoError(t, err)
 		observation = nextCookieObservation(t, ctx, server, "Hello")
-		require.Empty(t, observation.md.Get("cookie"), "custom transports must not inherit SDK cookies")
+		require.Equal(t, []string{"caller-credential=present"}, observation.md.Get("cookie"),
+			"custom transports must receive only the caller's cookies")
+		stream, err := rpc.GetWorkItems(customCtx, &protos.GetWorkItemsRequest{}, grpc.PerRPCCredentials(callCredentials))
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.NoError(t, err)
+		observation = nextCookieObservation(t, ctx, server, "GetWorkItems")
+		require.Equal(t, []string{"caller-credential=present"}, observation.md.Get("cookie"))
 		_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{})
 		require.NoError(t, err)
 		observation = nextCookieObservation(t, ctx, server, "GetInstance")
-		require.Equal(t, "hello1", cookieValues(strings.Join(observation.md.Get("cookie"), "; "))["test-route"],
+		cookies := cookieValues(strings.Join(observation.md.Get("cookie"), "; "))
+		require.Equal(t, map[string]string{"test-route": "hello1", "test-client": "client1"}, cookies,
 			"custom transport responses must not update the SDK jar")
+
+		ownedStream, err := rpc.GetWorkItems(ctx, &protos.GetWorkItemsRequest{}, grpc.PerRPCCredentials(callCredentials))
+		require.NoError(t, err)
+		_, err = ownedStream.Recv()
+		require.NoError(t, err)
+		nextCookieObservation(t, ctx, server, "GetWorkItems")
+		inherited := ownedStream.Context()
+		_, err = rpc.Hello(context.WithValue(inherited, redirectKey{}, true), &emptypb.Empty{}, grpc.PerRPCCredentials(callCredentials))
+		require.NoError(t, err)
+		observation = nextCookieObservation(t, ctx, server, "Hello")
+		require.Equal(t, []string{"caller-credential=present"}, observation.md.Get("cookie"),
+			"an inherited SDK stream context must not authorize cookies on a custom transport")
+		_, err = rpc.GetInstance(inherited, &protos.GetInstanceRequest{})
+		require.NoError(t, err)
+		observation = nextCookieObservation(t, ctx, server, "GetInstance")
+		cookies = cookieValues(strings.Join(observation.md.Get("cookie"), "; "))
+		require.Equal(t, map[string]string{
+			"test-route": "hello1", "test-client": "client1", "test-stream": "received",
+		}, cookies, "a previous call's credentials must not suppress this call's jar")
 	})
 
 	t.Run("silent intake does not block startup", func(t *testing.T) {
@@ -327,6 +516,31 @@ func TestSchedulerCookieTransports(t *testing.T) {
 			require.Equal(t, fmt.Sprintf("hello%d", i+2), cookieValues(strings.Join(intake.md.Get("cookie"), "; "))["test-route"])
 		}
 	})
+}
+
+func TestSchedulerCookieCredentialsRequireTLS(t *testing.T) {
+	server := &cookieTestServer{observed: make(chan cookieObservation, 4)}
+	listener, stop := startBufconnServer(t, server)
+	t.Cleanup(stop)
+	options, err := NewOptionsFromConnectionString("Endpoint=http://bufconn;TaskHub=default;Authentication=None")
+	require.NoError(t, err)
+	options.dialer = bufconnDialer(listener)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := NewClient(ctx, options, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+	nextCookieObservation(t, ctx, server, "Hello")
+	var calls atomic.Int32
+	callCredentials := cookieCallCredentials(func(context.Context, ...string) (map[string]string, error) {
+		calls.Add(1)
+		return map[string]string{"cookie": "test-route=credential"}, nil
+	})
+	rpc := protos.NewTaskHubSidecarServiceClient(c.connection)
+	_, err = rpc.GetInstance(ctx, &protos.GetInstanceRequest{}, grpc.PerRPCCredentials(callCredentials))
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+	require.Zero(t, calls.Load(), "secure credentials must not be evaluated on plaintext")
+	require.Empty(t, server.observed, "insecure calls must not reach the server")
 }
 
 // Client embeds *TaskHubGrpcClient: its value method set included the listener

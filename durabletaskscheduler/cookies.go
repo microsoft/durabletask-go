@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 
 	"golang.org/x/net/publicsuffix"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
@@ -22,9 +24,83 @@ type schedulerCookies struct {
 }
 
 type cookieRequestKey struct{}
+type cookieCallCredentialsKey struct{}
 
 type cookieRequest struct {
-	url atomic.Pointer[url.URL]
+	cookies         *schedulerCookies
+	callCredentials *cookiePerRPCCredentials
+	url             atomic.Pointer[url.URL]
+}
+
+type cookiePerRPCCredentials struct {
+	credentials.PerRPCCredentials
+}
+
+func (c *cookiePerRPCCredentials) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
+	values, err := c.PerRPCCredentials.GetRequestMetadata(ctx, uri...)
+	if err != nil {
+		return nil, err
+	}
+	request, ok := ctx.Value(cookieRequestKey{}).(*cookieRequest)
+	// A reused stream context is not proof that this call uses an SDK transport.
+	if !ok || request.callCredentials != c {
+		return values, nil
+	}
+	var supplied []string
+	for key, value := range values {
+		if strings.EqualFold(key, "cookie") && value != "" {
+			supplied = append(supplied, value)
+		}
+	}
+	header := request.cookies.requestHeader(ctx, uri, supplied...)
+	if header == "" {
+		return values, nil
+	}
+	merged := make(map[string]string, len(values)+1)
+	for key, value := range values {
+		if !strings.EqualFold(key, "cookie") {
+			merged[key] = value
+		}
+	}
+	merged["cookie"] = strings.Join(append(supplied, header), "; ")
+	return merged, nil
+}
+
+func withCookieCallCredentials(ctx context.Context, opts []grpc.CallOption) (context.Context, []grpc.CallOption) {
+	for i := len(opts) - 1; i >= 0; i-- {
+		var creds credentials.PerRPCCredentials
+		switch option := opts[i].(type) {
+		case grpc.PerRPCCredsCallOption:
+			creds = option.Creds
+		case *grpc.PerRPCCredsCallOption:
+			creds = option.Creds
+		default:
+			continue
+		}
+		if creds == nil {
+			break
+		}
+		// Defer cookies to the call credentials, without evaluating them before
+		// gRPC has checked transport security and supplied the actual audience.
+		callCredentials := &cookiePerRPCCredentials{creds}
+		opts = slices.Clone(opts)
+		opts[i] = grpc.PerRPCCredentials(callCredentials)
+		return context.WithValue(ctx, cookieCallCredentialsKey{}, callCredentials), opts
+	}
+	if ctx.Value(cookieCallCredentialsKey{}) != nil {
+		ctx = context.WithValue(ctx, cookieCallCredentialsKey{}, nil)
+	}
+	return ctx, opts
+}
+
+func cookieUnaryInterceptor(ctx context.Context, method string, request, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	ctx, opts = withCookieCallCredentials(ctx, opts)
+	return invoker(ctx, method, request, reply, cc, opts...)
+}
+
+func cookieStreamInterceptor(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	ctx, opts = withCookieCallCredentials(ctx, opts)
+	return streamer(ctx, desc, cc, method, opts...)
 }
 
 func newSchedulerCookies(endpoint string) (*schedulerCookies, error) {
@@ -41,9 +117,9 @@ func newSchedulerCookies(endpoint string) (*schedulerCookies, error) {
 
 // requestHeader runs inside the actual gRPC transport, after caller interceptors
 // and authority overrides. Its URL is also used to attribute response cookies.
-func (c *schedulerCookies) requestHeader(ctx context.Context, uri []string) string {
+func (c *schedulerCookies) requestHeader(ctx context.Context, uri []string, supplied ...string) string {
 	request, ok := ctx.Value(cookieRequestKey{}).(*cookieRequest)
-	if !ok || len(uri) != 1 {
+	if !ok || request.cookies != c || len(uri) != 1 {
 		return ""
 	}
 	info, ok := credentials.RequestInfoFromContext(ctx)
@@ -83,7 +159,7 @@ func (c *schedulerCookies) requestHeader(ctx context.Context, uri []string) stri
 	request.url.Store(&u)
 
 	md, _ := metadata.FromOutgoingContext(ctx)
-	explicit := (&http.Request{Header: http.Header{"Cookie": md.Get("cookie")}}).Cookies()
+	explicit := (&http.Request{Header: http.Header{"Cookie": append(md.Get("cookie"), supplied...)}}).Cookies()
 	header := &http.Request{Header: make(http.Header)}
 	for _, cookie := range c.jar.Cookies(&u) {
 		overridden := false
@@ -100,9 +176,10 @@ func (c *schedulerCookies) requestHeader(ctx context.Context, uri []string) stri
 	return header.Header.Get("Cookie")
 }
 
-func (*schedulerCookies) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+func (c *schedulerCookies) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
 	// gRPC tags each attempt separately, including transparent retries.
-	return context.WithValue(ctx, cookieRequestKey{}, &cookieRequest{})
+	callCredentials, _ := ctx.Value(cookieCallCredentialsKey{}).(*cookiePerRPCCredentials)
+	return context.WithValue(ctx, cookieRequestKey{}, &cookieRequest{cookies: c, callCredentials: callCredentials})
 }
 
 func (c *schedulerCookies) HandleRPC(ctx context.Context, event stats.RPCStats) {
@@ -116,7 +193,7 @@ func (c *schedulerCookies) HandleRPC(ctx context.Context, event stats.RPCStats) 
 		return
 	}
 	request, ok := ctx.Value(cookieRequestKey{}).(*cookieRequest)
-	if !ok {
+	if !ok || request.cookies != c {
 		return
 	}
 	u := request.url.Load()

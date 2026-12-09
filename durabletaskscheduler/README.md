@@ -163,10 +163,11 @@ The jar survives channel replacement but is never shared with another client or
 worker, even when they use the same `Options`. Response headers and trailers
 update the jar; domain, path, expiry, and `Secure` rules apply to the configured
 endpoint and the full RPC path. An authority override to another origin does not
-send or store SDK cookies. Cookies you set in outgoing context metadata take precedence for matching
-names; other metadata is left unchanged. Cookies supplied through
-`grpc.PerRPCCredentials` call options are not visible to the SDK, so do not use
-them for a cookie name that the service also sets. Use outgoing metadata instead.
+send or store SDK cookies. Cookies you set in outgoing context metadata or
+`grpc.PerRPCCredentials` call options take precedence over jar cookies with the
+same name. The SDK merges cookies inside the transport without evaluating caller
+credentials twice or changing their security requirements, errors, or other
+metadata.
 Borrowed or custom channels are not given the SDK-owned jar.
 
 Incoming gRPC messages are bounded to 64 MiB by default through

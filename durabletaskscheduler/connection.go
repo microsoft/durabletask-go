@@ -107,7 +107,7 @@ func (c *schedulerPerRPCCredentials) GetRequestMetadata(ctx context.Context, uri
 		}
 		values = state.metadata
 	}
-	if c.cookies != nil {
+	if c.cookies != nil && ctx.Value(cookieCallCredentialsKey{}) == nil {
 		if header := c.cookies.requestHeader(ctx, uri); header != "" {
 			values = maps.Clone(values)
 			values["cookie"] = header
@@ -535,9 +535,6 @@ func connect(
 			grpc.MaxCallRecvMsgSize(options.MaxReceiveMessageSize),
 		),
 	}
-	if options.cookies != nil {
-		dialOptions = append(dialOptions, grpc.WithStatsHandler(options.cookies))
-	}
 	if options.MaxSendMessageSize > 0 {
 		dialOptions = append(dialOptions, grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(options.MaxSendMessageSize),
@@ -555,6 +552,14 @@ func connect(
 	}
 	if len(options.StreamInterceptors) > 0 {
 		dialOptions = append(dialOptions, grpc.WithChainStreamInterceptor(options.StreamInterceptors...))
+	}
+	if options.cookies != nil {
+		// Run after caller interceptors so credentials they add are included.
+		dialOptions = append(dialOptions,
+			grpc.WithStatsHandler(options.cookies),
+			grpc.WithChainUnaryInterceptor(cookieUnaryInterceptor),
+			grpc.WithChainStreamInterceptor(cookieStreamInterceptor),
+		)
 	}
 	if role == clientRole {
 		dialOptions = append(dialOptions, grpc.WithDefaultServiceConfig(retryServiceConfig))
