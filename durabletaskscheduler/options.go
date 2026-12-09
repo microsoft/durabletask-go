@@ -154,7 +154,8 @@ type Options struct {
 	// DataConverter configures application payload serialization for both clients and workers.
 	DataConverter api.DataConverter
 
-	dialer func(context.Context, string) (net.Conn, error)
+	dialer  func(context.Context, string) (net.Conn, error)
+	cookies *schedulerCookies
 }
 
 func NewOptions(endpointAddress, taskHubName string) *Options {

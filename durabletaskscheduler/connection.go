@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"runtime/debug"
@@ -85,6 +86,7 @@ type schedulerPerRPCCredentials struct {
 	taskHub    string
 	userAgent  string
 	workerID   string
+	cookies    *schedulerCookies
 
 	metadataOnce sync.Once
 	// metadata is immutable after construction; gRPC copies it into each request.
@@ -96,15 +98,22 @@ type schedulerPerRPCCredentials struct {
 	retryAfter time.Time
 }
 
-func (c *schedulerPerRPCCredentials) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
+func (c *schedulerPerRPCCredentials) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
+	values := c.baseMetadata()
 	if c.credential != nil {
 		state, err := c.getToken(ctx)
 		if err != nil {
 			return nil, status.Errorf(codes.Unavailable, "failed to acquire DTS access token: %v", err)
 		}
-		return state.metadata, nil
+		values = state.metadata
 	}
-	return c.baseMetadata(), nil
+	if c.cookies != nil && ctx.Value(cookieCallCredentialsKey{}) == nil {
+		if header := c.cookies.requestHeader(ctx, uri); header != "" {
+			values = maps.Clone(values)
+			values["cookie"] = header
+		}
+	}
+	return values, nil
 }
 
 func (c *schedulerPerRPCCredentials) baseMetadata() map[string]string {
@@ -461,6 +470,10 @@ func prepareOptionsWith(options *Options, factory credentialFactory) (Options, e
 		prepared.Authentication = AuthenticationTokenCredential
 		prepared.Credential = credential
 	}
+	prepared.cookies, err = newSchedulerCookies(prepared.EndpointAddress)
+	if err != nil {
+		return Options{}, fmt.Errorf("failed to create DTS cookie jar: %w", err)
+	}
 	return prepared, nil
 }
 
@@ -480,6 +493,7 @@ func newPerRPCCredentials(
 		taskHub:    options.TaskHubName,
 		userAgent:  userAgent,
 		workerID:   workerID,
+		cookies:    options.cookies,
 	}
 }
 
@@ -504,10 +518,16 @@ func connect(
 
 	var transportCredentials credentials.TransportCredentials
 	if endpoint.Scheme == "https" {
-		transportCredentials = credentials.NewTLS(&tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ServerName: endpoint.Hostname(),
-		})
+		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+		if endpoint.Port() == "" {
+			// gRPC uses ServerName as the port-less :authority used before cookies.
+			// Brackets keep an IPv6 authority valid; TLS verification accepts them.
+			tlsConfig.ServerName = endpoint.Hostname()
+			if strings.Contains(tlsConfig.ServerName, ":") {
+				tlsConfig.ServerName = "[" + tlsConfig.ServerName + "]"
+			}
+		}
+		transportCredentials = credentials.NewTLS(tlsConfig)
 	} else {
 		transportCredentials = insecure.NewCredentials()
 	}
@@ -518,6 +538,12 @@ func connect(
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(options.MaxReceiveMessageSize),
 		),
+	}
+	if endpoint.Port() != "" {
+		// Keep an explicit port in :authority, from which gRPC derives credential
+		// and cookie audiences and TLS hostname verification. A TLS ServerName
+		// cannot carry the port, and gRPC rejects one that differs from this.
+		dialOptions = append(dialOptions, grpc.WithAuthority(endpoint.Host))
 	}
 	if options.MaxSendMessageSize > 0 {
 		dialOptions = append(dialOptions, grpc.WithDefaultCallOptions(
@@ -536,6 +562,14 @@ func connect(
 	}
 	if len(options.StreamInterceptors) > 0 {
 		dialOptions = append(dialOptions, grpc.WithChainStreamInterceptor(options.StreamInterceptors...))
+	}
+	if options.cookies != nil {
+		// Run after caller interceptors so credentials they add are included.
+		dialOptions = append(dialOptions,
+			grpc.WithStatsHandler(options.cookies),
+			grpc.WithChainUnaryInterceptor(cookieUnaryInterceptor),
+			grpc.WithChainStreamInterceptor(cookieStreamInterceptor),
+		)
 	}
 	if role == clientRole {
 		dialOptions = append(dialOptions, grpc.WithDefaultServiceConfig(retryServiceConfig))
