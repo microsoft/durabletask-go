@@ -114,7 +114,9 @@ func TestActivityContextReportsDeliveredExecution(t *testing.T) {
 	require.Len(t, seen, 3)
 	// Every activity was awaited before ContinueAsNew, so each was delivered
 	// for the execution that scheduled it.
-	require.NotEmpty(t, seen[0])
+	for i, executionID := range seen {
+		require.NotEmpty(t, executionID, "activity of generation %d reported no execution ID", i)
+	}
 	require.NotEqual(t, seen[0], seen[1])
 	require.NotEqual(t, seen[1], seen[2])
 	require.NotEqual(t, seen[0], seen[2])
