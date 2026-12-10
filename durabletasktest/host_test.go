@@ -80,6 +80,47 @@ func TestActivitySequence(t *testing.T) {
 	assert.Equal(t, api.HistoryEventExecutionCompleted, history.Events[len(history.Events)-1].Type)
 }
 
+func TestActivityContextReportsDeliveredExecution(t *testing.T) {
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddActivityN("Inspect", func(ctx task.ActivityContext) (any, error) {
+		info, ok := api.ActivityContextInfoFromContext(ctx.Context())
+		if !ok {
+			return nil, errors.New("missing activity context info")
+		}
+		return info.ExecutionID, nil
+	}))
+	require.NoError(t, r.AddOrchestratorN("Generations", func(ctx *task.OrchestrationContext) (any, error) {
+		var seen []string
+		if err := ctx.GetInput(&seen); err != nil {
+			return nil, err
+		}
+		var executionID string
+		if err := ctx.CallActivity("Inspect").Await(&executionID); err != nil {
+			return nil, err
+		}
+		seen = append(seen, executionID)
+		if len(seen) < 3 {
+			ctx.ContinueAsNew(seen)
+			return nil, nil
+		}
+		return seen, nil
+	}))
+	host := durabletasktest.New(t, r)
+
+	metadata := run(t, host, "Generations", api.WithInput([]string{}))
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var seen []string
+	require.NoError(t, metadata.ReadOutput(&seen))
+	require.Len(t, seen, 3)
+	// Every activity was awaited before ContinueAsNew, so each was delivered
+	// for the execution that scheduled it.
+	require.NotEmpty(t, seen[0])
+	require.NotEqual(t, seen[0], seen[1])
+	require.NotEqual(t, seen[1], seen[2])
+	require.NotEqual(t, seen[0], seen[2])
+	require.Equal(t, metadata.ExecutionID, seen[2])
+}
+
 func TestFanOutFanIn(t *testing.T) {
 	r := task.NewTaskRegistry()
 	require.NoError(t, r.AddActivityN("Square", func(ctx task.ActivityContext) (any, error) {

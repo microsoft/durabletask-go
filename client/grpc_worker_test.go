@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -443,6 +444,73 @@ func TestTaskHubGrpcWorkerAdvertisesCapabilitiesAndCompletesActivity(t *testing.
 	}, client.request.Capabilities)
 	require.Equal(t, "activity-token", client.activityCompletions[0].CompletionToken)
 	client.mu.Unlock()
+
+	cancel()
+	require.NoError(t, worker.Shutdown(context.Background()))
+}
+
+func TestTaskHubGrpcWorkerExposesWorkItemExecutionToActivity(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddActivityN("inspect", func(ctx task.ActivityContext) (any, error) {
+		info, ok := api.ActivityContextInfoFromContext(ctx.Context())
+		if !ok {
+			return nil, errors.New("missing activity context info")
+		}
+		return info, nil
+	}))
+	stream := newFakeWorkItemStream(2)
+	client := &fakeSchedulerClient{stream: stream}
+	worker := newFakeWorker(t, client)
+	worker.executor = task.NewTaskExecutor(registry)
+
+	stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
+		Request: &protos.WorkItem_ActivityRequest{ActivityRequest: &protos.ActivityRequest{
+			Name:   "inspect",
+			TaskId: 3,
+			OrchestrationInstance: &protos.OrchestrationInstance{
+				InstanceId:  "instance",
+				ExecutionId: wrapperspb.String("execution-named-on-work-item"),
+			},
+		}},
+		CompletionToken: "with-execution",
+	}}
+	stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
+		Request: &protos.WorkItem_ActivityRequest{ActivityRequest: &protos.ActivityRequest{
+			Name:                  "inspect",
+			TaskId:                4,
+			OrchestrationInstance: &protos.OrchestrationInstance{InstanceId: "instance"},
+		}},
+		CompletionToken: "without-execution",
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, worker.Start(ctx))
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.activityCompletions) == 2
+	}, 5*time.Second, time.Millisecond)
+
+	client.mu.Lock()
+	infos := make(map[string]api.ActivityContextInfo, len(client.activityCompletions))
+	for _, completion := range client.activityCompletions {
+		require.Nil(t, completion.FailureDetails)
+		var info api.ActivityContextInfo
+		require.NoError(t, json.Unmarshal([]byte(completion.Result.GetValue()), &info))
+		infos[completion.CompletionToken] = info
+	}
+	client.mu.Unlock()
+	require.Equal(t, api.ActivityContextInfo{
+		InstanceID:  "instance",
+		ExecutionID: "execution-named-on-work-item",
+		Name:        "inspect",
+		TaskID:      3,
+	}, infos["with-execution"])
+	require.Equal(t, api.ActivityContextInfo{
+		InstanceID: "instance",
+		Name:       "inspect",
+		TaskID:     4,
+	}, infos["without-execution"])
 
 	cancel()
 	require.NoError(t, worker.Shutdown(context.Background()))

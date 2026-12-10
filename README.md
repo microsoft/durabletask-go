@@ -603,7 +603,10 @@ Distributed trace context remains a separate protocol field.
 
 Activity contexts expose the activity's own name, version, and task ID in
 `api.ActivityContextInfo`, and the owning instance ID in
-`api.OrchestrationContextInfo`. Orchestrator contexts obtain their full identity
+`api.OrchestrationContextInfo`. `api.ActivityContextInfo.ExecutionID` is the
+orchestration execution ID that the backend named on the delivered activity
+work item. The SDK passes it through unchanged and does not verify which
+execution scheduled the activity. Orchestrator contexts obtain their full identity
 from native history fields, including after sub-orchestration starts and
 ContinueAsNew version changes.
 

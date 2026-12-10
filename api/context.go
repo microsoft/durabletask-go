@@ -13,7 +13,8 @@ type ContextFields map[string]string
 
 // OrchestrationContextInfo identifies the orchestration associated with a task context.
 // Orchestrator contexts contain the full persisted identity. Activity work items
-// supply only InstanceID; the activity's own identity is in ActivityContextInfo.
+// supply only InstanceID; the activity's own identity, including the execution
+// named on its work item, is in ActivityContextInfo.
 type OrchestrationContextInfo struct {
 	InstanceID       InstanceID
 	Name             string
@@ -24,9 +25,15 @@ type OrchestrationContextInfo struct {
 // ActivityContextInfo identifies the activity associated with a task context.
 type ActivityContextInfo struct {
 	InstanceID InstanceID
-	Name       string
-	Version    string
-	TaskID     int32
+	// ExecutionID is the orchestration execution ID that the backend named on
+	// the delivered activity work item. It is empty when the work item named no
+	// execution or when the activity did not run from a worker-delivered work
+	// item. The backend chooses this value; the SDK does not verify that the
+	// named execution is the one that scheduled the activity.
+	ExecutionID string
+	Name        string
+	Version     string
+	TaskID      int32
 }
 
 // EntityContextInfo identifies the entity operation associated with a task context.
