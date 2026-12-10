@@ -204,10 +204,11 @@ func TestSubOrchestrationAndContinueAsNewUseNativeIdentity(t *testing.T) {
 		Info   api.OrchestrationContextInfo
 		Fields api.ContextFields
 	}
+	var childExecutionID string
 	require.NoError(t, registry.AddOrchestratorNVersion("child", "c1", func(ctx *OrchestrationContext) (any, error) {
 		info, _ := api.OrchestrationContextInfoFromContext(ctx.Context())
 		require.Equal(t, api.OrchestrationContextInfo{
-			InstanceID: ctx.ID, Name: "child", Version: "c1", ParentInstanceID: "instance",
+			InstanceID: ctx.ID, ExecutionID: childExecutionID, Name: "child", Version: "c1", ParentInstanceID: "instance",
 		}, info)
 		ctx.ContinueAsNew("next", WithContinueAsNewVersion("c2"))
 		return nil, nil
@@ -238,6 +239,8 @@ func TestSubOrchestrationAndContinueAsNewUseNativeIdentity(t *testing.T) {
 	parent := helpers.NewParentInfo(0, "parent", "instance")
 	childStarted := helpers.NewExecutionStartedEvent(child.Name, child.InstanceId, child.Input,
 		parent, nil, nil, child.Version)
+	childExecutionID = childStarted.GetExecutionStarted().GetOrchestrationInstance().GetExecutionId().GetValue()
+	require.NotEmpty(t, childExecutionID)
 	childStarted.GetExecutionStarted().Tags = contextprop.Clone(child.Tags)
 	childResponse := executeOrchestrationTurn(t, registry, api.InstanceID(child.InstanceId), nil,
 		[]*protos.HistoryEvent{childStarted})
@@ -253,8 +256,13 @@ func TestSubOrchestrationAndContinueAsNewUseNativeIdentity(t *testing.T) {
 	var output state
 	require.NoError(t, json.Unmarshal([]byte(completionResult(t, next)), &output))
 	require.Equal(t, api.OrchestrationContextInfo{
-		InstanceID: api.InstanceID(child.InstanceId), Name: "child", Version: "c2", ParentInstanceID: "instance",
+		InstanceID:       api.InstanceID(child.InstanceId),
+		ExecutionID:      nextStarted.GetExecutionStarted().GetOrchestrationInstance().GetExecutionId().GetValue(),
+		Name:             "child",
+		Version:          "c2",
+		ParentInstanceID: "instance",
 	}, output.Info)
+	require.NotEqual(t, childExecutionID, output.Info.ExecutionID)
 	require.Equal(t, api.ContextFields{"tenant": "child"}, output.Fields)
 	require.Equal(t, map[string]string{
 		tagcodec.ContextEncodingTag: "1", "scope": "child", "user": "retained",
