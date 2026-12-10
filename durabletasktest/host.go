@@ -78,6 +78,7 @@ type options struct {
 	logger              api.Logger
 	workerOptions       []client.TaskHubGrpcWorkerOption
 	clientOptions       []client.TaskHubGrpcClientOption
+	configureRegistry   func(*client.TaskHubGrpcClient, *task.TaskRegistry) error
 	reportDroppedSignal func(message string)
 }
 
@@ -92,6 +93,16 @@ func WithLogger(logger api.Logger) Option {
 // converter or versioning settings.
 func WithWorkerOptions(opts ...client.TaskHubGrpcWorkerOption) Option {
 	return func(o *options) { o.workerOptions = append(o.workerOptions, opts...) }
+}
+
+// WithRegistry registers tasks against the host's registry after its client
+// exists and before its worker starts. Use it for an activity that needs the
+// host's client, which cannot be built before [New] returns. Registering after
+// [New] works only while the worker does not derive its work-item filters from
+// the registry; with [client.WithAutoWorkItemFilters] it takes a snapshot at
+// startup, and a task added later is never dispatched.
+func WithRegistry(configure func(*client.TaskHubGrpcClient, *task.TaskRegistry) error) Option {
+	return func(o *options) { o.configureRegistry = configure }
 }
 
 // WithClientOptions adds options for the host's client, such as a data converter.
@@ -164,6 +175,12 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 		return nil, err
 	}
 	h.client = client.NewTaskHubGrpcClient(h.clientConn, o.logger, o.clientOptions...)
+	if o.configureRegistry != nil {
+		if err := o.configureRegistry(h.client, registry); err != nil {
+			h.stop()
+			return nil, fmt.Errorf("configure registry: %w", err)
+		}
+	}
 
 	factory := func(context.Context) (grpc.ClientConnInterface, io.Closer, error) {
 		conn, err := h.dial()

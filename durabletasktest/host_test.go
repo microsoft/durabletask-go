@@ -1048,3 +1048,30 @@ func TestQueryByTaskHubNameIsNotSupported(t *testing.T) {
 	_, err := host.Client().QueryInstances(testContext(t), api.OrchestrationQuery{TaskHubNames: []string{"hub"}})
 	assert.ErrorIs(t, err, api.ErrFeatureNotSupported)
 }
+
+func TestWithRegistryRegistersTasksBeforeTheWorkerStarts(t *testing.T) {
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddOrchestratorN("Signal", func(ctx *task.OrchestrationContext) (any, error) {
+		var out string
+		if err := ctx.CallActivity("Raise").Await(&out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}))
+	var gotClient bool
+	host := durabletasktest.New(t, r,
+		// The worker snapshots the registry to build its work-item filters, so
+		// a task added after New is never dispatched.
+		durabletasktest.WithWorkerOptions(client.WithAutoWorkItemFilters()),
+		durabletasktest.WithRegistry(func(c *client.TaskHubGrpcClient, reg *task.TaskRegistry) error {
+			gotClient = c != nil
+			return reg.AddActivityN("Raise", func(ctx task.ActivityContext) (any, error) {
+				return "raised", nil
+			})
+		}),
+	)
+	require.True(t, gotClient, "the callback should receive the host's client")
+
+	metadata := run(t, host, "Signal")
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+}
