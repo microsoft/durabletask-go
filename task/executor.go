@@ -201,11 +201,10 @@ func (te *taskExecutor) ExecuteActivity(ctx context.Context, id api.InstanceID, 
 	}
 	ctx = api.WithOrchestrationContextInfo(ctx, orchestrationInfo)
 	ctx = api.WithActivityContextInfo(ctx, api.ActivityContextInfo{
-		InstanceID:  id,
-		ExecutionID: helpers.ActivityExecutionIDFromContext(ctx),
-		Name:        ts.Name,
-		Version:     ts.GetVersion().GetValue(),
-		TaskID:      e.EventId,
+		InstanceID: id,
+		Name:       ts.Name,
+		Version:    ts.GetVersion().GetValue(),
+		TaskID:     e.EventId,
 	})
 	ctx = withActivityLogger(ctx, te.logger)
 	invoker, ok := te.Registry.getActivity(ts.Name, ts.GetVersion().GetValue())

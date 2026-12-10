@@ -358,14 +358,16 @@ func TestActivityExplicitContextIdentityIsPreserved(t *testing.T) {
 	require.NoError(t, registry.AddActivityN("inspect", func(ctx ActivityContext) (any, error) {
 		info, _ := api.OrchestrationContextInfoFromContext(ctx.Context())
 		require.Equal(t, api.OrchestrationContextInfo{
-			InstanceID: "explicit-instance", Name: "explicit-name", Version: "explicit-version", ParentInstanceID: "explicit-parent",
+			InstanceID: "explicit-instance", ExecutionID: "explicit-execution", Name: "explicit-name",
+			Version: "explicit-version", ParentInstanceID: "explicit-parent",
 		}, info)
 		require.Equal(t, api.ContextFields{"tenant": "durable", "worker": "local"},
 			api.ContextFieldsFromContext(ctx.Context()))
 		return "retained", nil
 	}))
 	base := api.WithOrchestrationContextInfo(context.Background(), api.OrchestrationContextInfo{
-		InstanceID: "explicit-instance", Name: "explicit-name", Version: "explicit-version", ParentInstanceID: "explicit-parent",
+		InstanceID: "explicit-instance", ExecutionID: "explicit-execution", Name: "explicit-name",
+		Version: "explicit-version", ParentInstanceID: "explicit-parent",
 	})
 	event := helpers.NewTaskScheduledEvent(4, "inspect", nil, nil, nil)
 	event.GetTaskScheduled().Tags = contextprop.Encode(api.ContextFields{"tenant": "durable"},

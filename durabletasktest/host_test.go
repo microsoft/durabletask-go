@@ -83,9 +83,9 @@ func TestActivitySequence(t *testing.T) {
 func TestActivityContextReportsDeliveredExecution(t *testing.T) {
 	r := task.NewTaskRegistry()
 	require.NoError(t, r.AddActivityN("Inspect", func(ctx task.ActivityContext) (any, error) {
-		info, ok := api.ActivityContextInfoFromContext(ctx.Context())
+		info, ok := api.OrchestrationContextInfoFromContext(ctx.Context())
 		if !ok {
-			return nil, errors.New("missing activity context info")
+			return nil, errors.New("missing orchestration context info")
 		}
 		return info.ExecutionID, nil
 	}))

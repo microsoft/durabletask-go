@@ -451,12 +451,20 @@ func TestTaskHubGrpcWorkerAdvertisesCapabilitiesAndCompletesActivity(t *testing.
 
 func TestTaskHubGrpcWorkerExposesWorkItemExecutionToActivity(t *testing.T) {
 	registry := task.NewTaskRegistry()
+	type identity struct {
+		Orchestration api.OrchestrationContextInfo
+		Activity      api.ActivityContextInfo
+	}
 	require.NoError(t, registry.AddActivityN("inspect", func(ctx task.ActivityContext) (any, error) {
-		info, ok := api.ActivityContextInfoFromContext(ctx.Context())
+		orchestration, ok := api.OrchestrationContextInfoFromContext(ctx.Context())
+		if !ok {
+			return nil, errors.New("missing orchestration context info")
+		}
+		activity, ok := api.ActivityContextInfoFromContext(ctx.Context())
 		if !ok {
 			return nil, errors.New("missing activity context info")
 		}
-		return info, nil
+		return identity{orchestration, activity}, nil
 	}))
 	stream := newFakeWorkItemStream(2)
 	client := &fakeSchedulerClient{stream: stream}
@@ -492,25 +500,25 @@ func TestTaskHubGrpcWorkerExposesWorkItemExecutionToActivity(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 
 	client.mu.Lock()
-	infos := make(map[string]api.ActivityContextInfo, len(client.activityCompletions))
+	identities := make(map[string]identity, len(client.activityCompletions))
 	for _, completion := range client.activityCompletions {
 		require.Nil(t, completion.FailureDetails)
-		var info api.ActivityContextInfo
-		require.NoError(t, json.Unmarshal([]byte(completion.Result.GetValue()), &info))
-		infos[completion.CompletionToken] = info
+		var got identity
+		require.NoError(t, json.Unmarshal([]byte(completion.Result.GetValue()), &got))
+		identities[completion.CompletionToken] = got
 	}
 	client.mu.Unlock()
-	require.Equal(t, api.ActivityContextInfo{
-		InstanceID:  "instance",
-		ExecutionID: "execution-named-on-work-item",
-		Name:        "inspect",
-		TaskID:      3,
-	}, infos["with-execution"])
-	require.Equal(t, api.ActivityContextInfo{
-		InstanceID: "instance",
-		Name:       "inspect",
-		TaskID:     4,
-	}, infos["without-execution"])
+	require.Equal(t, identity{
+		Orchestration: api.OrchestrationContextInfo{
+			InstanceID:  "instance",
+			ExecutionID: "execution-named-on-work-item",
+		},
+		Activity: api.ActivityContextInfo{InstanceID: "instance", Name: "inspect", TaskID: 3},
+	}, identities["with-execution"])
+	require.Equal(t, identity{
+		Orchestration: api.OrchestrationContextInfo{InstanceID: "instance"},
+		Activity:      api.ActivityContextInfo{InstanceID: "instance", Name: "inspect", TaskID: 4},
+	}, identities["without-execution"])
 
 	cancel()
 	require.NoError(t, worker.Shutdown(context.Background()))

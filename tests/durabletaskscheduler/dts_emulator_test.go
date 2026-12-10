@@ -452,9 +452,9 @@ func uniqueInstanceID(prefix string) api.InstanceID {
 func TestDTSEmulatorActivityContextReportsDeliveredExecution(t *testing.T) {
 	registry := task.NewTaskRegistry()
 	require.NoError(t, registry.AddActivityN("DTSInspectExecution", func(ctx task.ActivityContext) (any, error) {
-		info, ok := api.ActivityContextInfoFromContext(ctx.Context())
+		info, ok := api.OrchestrationContextInfoFromContext(ctx.Context())
 		if !ok {
-			return nil, errors.New("missing activity context info")
+			return nil, errors.New("missing orchestration context info")
 		}
 		return info.ExecutionID, nil
 	}))

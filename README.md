@@ -602,13 +602,19 @@ present, the encoding marker separates user tags from context fields.
 Distributed trace context remains a separate protocol field.
 
 Activity contexts expose the activity's own name, version, and task ID in
-`api.ActivityContextInfo`, and the owning instance ID in
-`api.OrchestrationContextInfo`. `api.ActivityContextInfo.ExecutionID` is the
-orchestration execution ID that the backend named on the delivered activity
-work item. The SDK passes it through unchanged and does not verify which
-execution scheduled the activity. Orchestrator contexts obtain their full identity
+`api.ActivityContextInfo`, and the owning instance ID and execution ID in
+`api.OrchestrationContextInfo`. Orchestrator contexts obtain their full identity
 from native history fields, including after sub-orchestration starts and
 ContinueAsNew version changes.
+
+In an activity context, `api.OrchestrationContextInfo.ExecutionID` is the
+execution ID that the backend named on the delivered work item: the execution at
+delivery, not necessarily the one that scheduled the activity. For example, DTS
+can deliver an activity that one execution scheduled after ContinueAsNew, while
+the next execution is running, with the next execution's ID; the in-memory test
+host reports the scheduling execution's ID instead. After a rewind, a rerun of a
+failed activity reports the new execution. The ID is opaque and can be empty.
+Use it for correlation, not as an idempotency key or a fencing token.
 
 The client sends the caller's trace context, including its sampling decision and tracestate, when it schedules an orchestration or signals an entity. By default, the worker propagates action trace contexts without emitting Durable Task spans. DTS persists and forwards trace context but doesn't emit durable spans either. Opt-in tracing adds replay-aware client and worker spans through your application's provider. V2 entity requests do not carry per-operation trace context, so entity execution spans are independent roots.
 
