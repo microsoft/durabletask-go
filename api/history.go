@@ -62,7 +62,9 @@ type HistoryQuery struct {
 	// ExecutionID selects a specific execution. Empty selects the service's
 	// current execution. GetOrchestrationHistory verifies a nonempty selection
 	// against ExecutionStarted events and rejects missing or conflicting IDs
-	// with an error that wraps ErrHistoryExecutionMismatch.
+	// with an error that wraps ErrHistoryExecutionMismatch, so a successful
+	// read returns only the requested execution's history. Whether the history
+	// of an earlier execution can still be read depends on the backend.
 	ExecutionID string
 	// MaxEvents bounds the buffered GetOrchestrationHistory result. It is
 	// validated but ignored by StreamOrchestrationHistory, which does not retain
