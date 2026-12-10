@@ -484,16 +484,12 @@ func TestDTSEmulatorPinnedHistoryOfContinuedExecution(t *testing.T) {
 	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, completed.RuntimeStatus)
 	require.NotEqual(t, started.ExecutionID, completed.ExecutionID)
 
-	// A pinned read of the continued execution must never return the history
-	// of the execution that replaced it.
+	// DTS doesn't return the history of an execution that ContinueAsNew
+	// replaced. A read pinned to that execution must fail with a mismatch
+	// rather than return the history of the execution that replaced it.
 	history, err := managementClient.GetOrchestrationHistory(ctx, instanceID, api.HistoryQuery{ExecutionID: started.ExecutionID})
 	require.Nil(t, history)
-	require.Error(t, err)
-	if errors.Is(err, api.ErrHistoryExecutionMismatch) {
-		t.Logf("DTS emulator returned another execution's history for a pinned read: %v", err)
-	} else {
-		require.ErrorIs(t, err, api.ErrInstanceNotFound)
-	}
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 
 	history, err = managementClient.GetOrchestrationHistory(ctx, instanceID, api.HistoryQuery{ExecutionID: completed.ExecutionID})
 	require.NoError(t, err)
