@@ -102,6 +102,38 @@ func TestOrchestrationContextPropagatesOnlyPersistedIdentityAndFields(t *testing
 	}
 }
 
+func TestOrchestrationContextExecutionIDComesFromHistory(t *testing.T) {
+	registry := NewTaskRegistry()
+	if err := registry.AddOrchestratorN("execution-id", func(ctx *OrchestrationContext) (any, error) {
+		derived, cancel := ctx.WithCancel()
+		defer cancel()
+		return []string{ctx.ExecutionID(), derived.ExecutionID()}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, executionID := range []string{"execution-a", "execution-b", ""} {
+		started := helpers.NewExecutionStartedEvent("execution-id", "instance", nil, nil, nil, nil)
+		started.GetExecutionStarted().OrchestrationInstance.ExecutionId = nil
+		if executionID != "" {
+			started.GetExecutionStarted().OrchestrationInstance.ExecutionId = wrapperspb.String(executionID)
+		}
+		events := []*protos.HistoryEvent{helpers.NewOrchestratorStartedEvent(), started}
+		first := completionResult(t, executeOrchestrationTurn(t, registry, "instance", nil, events))
+		replayed := completionResult(t, executeOrchestrationTurn(t, registry, "instance", events, nil))
+		if first != replayed {
+			t.Fatalf("execution ID changed on replay: first=%s replayed=%s", first, replayed)
+		}
+		var output []string
+		if err := json.Unmarshal([]byte(first), &output); err != nil {
+			t.Fatal(err)
+		}
+		if len(output) != 2 || output[0] != executionID || output[1] != executionID {
+			t.Fatalf("unexpected execution IDs for %q: %q", executionID, output)
+		}
+	}
+}
+
 func TestActivityContextPropagatesIdentityFieldsAndLogger(t *testing.T) {
 	registry := NewTaskRegistry()
 	if err := registry.AddActivityN("inspect", func(ctx ActivityContext) (any, error) {

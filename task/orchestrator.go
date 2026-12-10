@@ -540,6 +540,16 @@ func (ctx *OrchestrationContext) HistoryLength() int {
 	return len(engine.oldEvents) + len(engine.newEvents)
 }
 
+// ExecutionID returns the ID of this orchestration execution, as recorded in
+// its ExecutionStarted history event. Every replay of the execution returns the
+// same value. Each execution, for example one started by ContinueAsNew or
+// restart, reports the ID in its own ExecutionStarted event. Rewind rewrites
+// that event with a new execution ID, so a rewound execution replays with the
+// new ID. It returns "" when the history records no execution ID.
+func (ctx *OrchestrationContext) ExecutionID() string {
+	return ctx.engineContext().executionID
+}
+
 // HistoryLimitExceeded reports whether MaxHistoryEvents was exceeded.
 func (ctx *OrchestrationContext) HistoryLimitExceeded() bool {
 	engine := ctx.engineContext()
