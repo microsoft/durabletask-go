@@ -605,7 +605,10 @@ Activity contexts expose the activity's own name, version, and task ID in
 `api.ActivityContextInfo`, and the owning instance ID in
 `api.OrchestrationContextInfo`. Orchestrator contexts obtain their full identity
 from native history fields, including after sub-orchestration starts and
-ContinueAsNew version changes.
+ContinueAsNew version changes. `OrchestrationContext.ExecutionID` returns the
+execution ID recorded in the execution's `ExecutionStarted` event. It is stable
+across replays of one execution; a rewound execution replays with the new ID
+that rewind assigns.
 
 The client sends the caller's trace context, including its sampling decision and tracestate, when it schedules an orchestration or signals an entity. By default, the worker propagates action trace contexts without emitting Durable Task spans. DTS persists and forwards trace context but doesn't emit durable spans either. Opt-in tracing adds replay-aware client and worker spans through your application's provider. V2 entity requests do not carry per-operation trace context, so entity execution spans are independent roots.
 

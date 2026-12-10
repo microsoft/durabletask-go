@@ -80,6 +80,38 @@ func TestActivitySequence(t *testing.T) {
 	assert.Equal(t, api.HistoryEventExecutionCompleted, history.Events[len(history.Events)-1].Type)
 }
 
+func TestOrchestrationContextReportsOwnExecution(t *testing.T) {
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddOrchestratorN("Generations", func(ctx *task.OrchestrationContext) (any, error) {
+		var seen []string
+		if err := ctx.GetInput(&seen); err != nil {
+			return nil, err
+		}
+		seen = append(seen, ctx.ExecutionID())
+		if len(seen) < 3 {
+			ctx.ContinueAsNew(seen)
+			return nil, nil
+		}
+		return seen, nil
+	}))
+	host := durabletasktest.New(t, r)
+
+	metadata := run(t, host, "Generations", api.WithInput([]string{}))
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var seen []string
+	require.NoError(t, metadata.ReadOutput(&seen))
+	require.Len(t, seen, 3)
+	require.NotEmpty(t, seen[0])
+	require.NotEqual(t, seen[0], seen[1])
+	require.NotEqual(t, seen[1], seen[2])
+	require.NotEqual(t, seen[0], seen[2])
+	require.Equal(t, metadata.ExecutionID, seen[2])
+
+	history, err := host.Client().GetOrchestrationHistory(testContext(t), metadata.InstanceID, api.HistoryQuery{})
+	require.NoError(t, err)
+	require.Equal(t, seen[2], history.ExecutionID)
+}
+
 func TestFanOutFanIn(t *testing.T) {
 	r := task.NewTaskRegistry()
 	require.NoError(t, r.AddActivityN("Square", func(ctx task.ActivityContext) (any, error) {

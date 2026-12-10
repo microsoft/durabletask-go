@@ -449,6 +449,47 @@ func uniqueInstanceID(prefix string) api.InstanceID {
 	return api.InstanceID(prefix + "-" + uuid.NewString())
 }
 
+func TestDTSEmulatorOrchestrationContextReportsOwnExecution(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddOrchestratorN("DTSOwnExecutionGenerations", func(ctx *task.OrchestrationContext) (any, error) {
+		var seen []string
+		if err := ctx.GetInput(&seen); err != nil {
+			return nil, err
+		}
+		seen = append(seen, ctx.ExecutionID())
+		if len(seen) < 3 {
+			ctx.ContinueAsNew(seen)
+			return nil, nil
+		}
+		return seen, nil
+	}))
+	managementClient, _, _ := startEmulatorClientAndWorker(t, registry)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	instanceID, err := managementClient.ScheduleNewOrchestration(
+		ctx,
+		"DTSOwnExecutionGenerations",
+		api.WithInstanceID(uniqueInstanceID("go-own-execution")),
+		api.WithInput([]string{}),
+	)
+	require.NoError(t, err)
+	metadata, err := managementClient.WaitForOrchestrationCompletion(ctx, instanceID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var seen []string
+	require.NoError(t, metadata.ReadOutput(&seen))
+	require.Len(t, seen, 3)
+	require.NotEmpty(t, seen[0])
+	require.NotEqual(t, seen[0], seen[1])
+	require.NotEqual(t, seen[1], seen[2])
+	require.NotEqual(t, seen[0], seen[2])
+	require.Equal(t, metadata.ExecutionID, seen[2])
+
+	history, err := managementClient.GetOrchestrationHistory(ctx, instanceID, api.HistoryQuery{ExecutionID: seen[2]})
+	require.NoError(t, err)
+	require.Equal(t, seen[2], history.ExecutionID)
+}
+
 func TestDTSEmulatorScheduledFilteredLargePayloadWorker(t *testing.T) {
 	store := payload.NewMemoryStore()
 	options := emulatorOptions(t)
