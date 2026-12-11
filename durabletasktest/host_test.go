@@ -1048,3 +1048,123 @@ func TestQueryByTaskHubNameIsNotSupported(t *testing.T) {
 	_, err := host.Client().QueryInstances(testContext(t), api.OrchestrationQuery{TaskHubNames: []string{"hub"}})
 	assert.ErrorIs(t, err, api.ErrFeatureNotSupported)
 }
+
+func TestTerminalOrchestrationCancelsQueuedActivities(t *testing.T) {
+	for _, scenario := range []string{"completed", "failed", "terminated", "restarted"} {
+		t.Run(scenario, func(t *testing.T) {
+			var cancelledCalls, probeCalls atomic.Int32
+			var holdStartedOnce, releaseHoldOnce sync.Once
+			holdStarted, releaseHold := make(chan struct{}), make(chan struct{})
+			unblockHold := func() { releaseHoldOnce.Do(func() { close(releaseHold) }) }
+
+			r := task.NewTaskRegistry()
+			require.NoError(t, r.AddActivityN("Hold", func(ctx task.ActivityContext) (any, error) {
+				holdStartedOnce.Do(func() { close(holdStarted) })
+				select {
+				case <-releaseHold:
+					return "released", nil
+				case <-ctx.Context().Done():
+					return nil, ctx.Context().Err()
+				}
+			}))
+			require.NoError(t, r.AddActivityN("Cancelled", func(task.ActivityContext) (any, error) {
+				cancelledCalls.Add(1)
+				return "ran", nil
+			}))
+			require.NoError(t, r.AddActivityN("Probe", func(task.ActivityContext) (any, error) {
+				probeCalls.Add(1)
+				return "probed", nil
+			}))
+			require.NoError(t, r.AddOrchestratorN("HoldOrch", func(ctx *task.OrchestrationContext) (any, error) {
+				return nil, ctx.CallActivity("Hold").Await(nil)
+			}))
+			require.NoError(t, r.AddOrchestratorN("ProbeOrch", func(ctx *task.OrchestrationContext) (any, error) {
+				return nil, ctx.CallActivity("Probe").Await(nil)
+			}))
+			require.NoError(t, r.AddOrchestratorN("Target", func(ctx *task.OrchestrationContext) (any, error) {
+				var mode string
+				if err := ctx.GetInput(&mode); err != nil {
+					return nil, err
+				}
+				_ = ctx.CallActivity("Cancelled")
+				switch mode {
+				case "completed":
+					return "done", nil
+				case "failed":
+					return nil, errors.New("boom")
+				case "terminated":
+					return nil, ctx.WaitForSingleEvent("never", -1).Await(nil)
+				default:
+					return nil, fmt.Errorf("unexpected mode %q", mode)
+				}
+			}))
+
+			host := durabletasktest.New(t, r,
+				durabletasktest.WithWorkerOptions(client.WithMaxConcurrentActivityWorkItems(1)),
+			)
+			t.Cleanup(unblockHold)
+			ctx := testContext(t)
+
+			// Occupy the single activity slot so Target's scheduled activity stays queued.
+			holdID, err := host.Client().ScheduleNewOrchestration(ctx, "HoldOrch")
+			require.NoError(t, err)
+			select {
+			case <-holdStarted:
+			case <-ctx.Done():
+				require.FailNow(t, "timed out waiting for Hold activity to start")
+			}
+
+			inputMode := scenario
+			if scenario == "restarted" {
+				inputMode = "completed"
+			}
+			targetID, err := host.Client().ScheduleNewOrchestration(ctx, "Target", api.WithInput(inputMode))
+			require.NoError(t, err)
+
+			if scenario == "terminated" {
+				require.Eventually(t, func() bool {
+					history, histErr := host.Client().GetOrchestrationHistory(ctx, targetID, api.HistoryQuery{})
+					if histErr != nil {
+						return false
+					}
+					for _, event := range history.Events {
+						if event.Type == api.HistoryEventTaskScheduled {
+							return true
+						}
+					}
+					return false
+				}, 10*time.Second, 5*time.Millisecond)
+				require.NoError(t, host.Client().TerminateOrchestration(ctx, targetID))
+			}
+
+			meta, err := host.Client().WaitForOrchestrationCompletion(ctx, targetID)
+			require.NoError(t, err)
+			switch scenario {
+			case "completed", "restarted":
+				require.Equal(t, api.RUNTIME_STATUS_COMPLETED, meta.RuntimeStatus)
+			case "failed":
+				require.Equal(t, api.RUNTIME_STATUS_FAILED, meta.RuntimeStatus)
+			case "terminated":
+				require.Equal(t, api.RUNTIME_STATUS_TERMINATED, meta.RuntimeStatus)
+			}
+
+			if scenario == "restarted" {
+				_, err = host.Client().RestartInstance(ctx, targetID)
+				require.NoError(t, err)
+				restartedMeta, waitErr := host.Client().WaitForOrchestrationCompletion(ctx, targetID)
+				require.NoError(t, waitErr)
+				require.Equal(t, api.RUNTIME_STATUS_COMPLETED, restartedMeta.RuntimeStatus)
+			}
+
+			unblockHold()
+			holdMeta, err := host.Client().WaitForOrchestrationCompletion(ctx, holdID)
+			require.NoError(t, err)
+			require.Equal(t, api.RUNTIME_STATUS_COMPLETED, holdMeta.RuntimeStatus)
+
+			probeMeta := run(t, host, "ProbeOrch")
+			require.Equal(t, api.RUNTIME_STATUS_COMPLETED, probeMeta.RuntimeStatus)
+			assert.EqualValues(t, 1, probeCalls.Load())
+			assert.Zero(t, cancelledCalls.Load(), "undispatched activity must not run after terminal transition")
+		})
+	}
+}
