@@ -45,7 +45,7 @@ jobs:
     # the end-to-end and blob storage tests.
     services:
       dts:
-        image: mcr.microsoft.com/dts/dts-emulator:latest@sha256:361323065a608d605f9d3ae56b854eb11f1c47fcc16845a37f948f03ca9c5fac
+        image: mcr.microsoft.com/dts/dts-emulator:latest@sha256:e85c1dff91544917c64bba4c8084444106d62e842f190b5c1fa0f5ecfcf046a3
         env:
           DTS_TASK_HUB_NAMES: default
         ports:
