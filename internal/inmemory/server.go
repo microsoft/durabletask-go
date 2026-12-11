@@ -539,15 +539,25 @@ func (s *Server) lookupLocked(id string) (*instance, error) {
 }
 
 // StreamInstanceHistory streams an instance's committed history.
+//
+// Client reads match the DTS emulator: they ignore the requested execution ID
+// and stream the current execution's history, and an unknown instance yields an
+// empty stream rather than NotFound. Worker reads (ForWorkItemProcessing) must
+// name the current execution of an existing instance.
 func (s *Server) StreamInstanceHistory(
 	req *protos.StreamInstanceHistoryRequest,
 	stream grpc.ServerStreamingServer[protos.HistoryChunk],
 ) error {
 	s.mu.Lock()
 	inst, ok := s.instances[req.GetInstanceId()]
-	if !ok || (req.GetExecutionId() != nil && req.GetExecutionId().GetValue() != inst.executionID) {
+	if req.GetForWorkItemProcessing() &&
+		(!ok || (req.GetExecutionId() != nil && req.GetExecutionId().GetValue() != inst.executionID)) {
 		s.mu.Unlock()
 		return status.Errorf(codes.NotFound, "orchestration instance %q not found", req.GetInstanceId())
+	}
+	if !ok {
+		s.mu.Unlock()
+		return nil
 	}
 	history := slices.Clone(inst.history)
 	s.mu.Unlock()
