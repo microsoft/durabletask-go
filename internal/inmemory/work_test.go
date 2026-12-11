@@ -1435,14 +1435,17 @@ func TestFailedInstanceRewindRequeuesCanceledActivity(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	s.mu.Lock()
-	require.Empty(t, s.actQueue, "queued activity must be canceled while failed")
-	inst := s.instances["id"]
-	started := inst.history[1]
-	require.NotNil(t, started.GetExecutionStarted())
-	scheduled := inst.history[2]
-	require.NotNil(t, scheduled.GetTaskScheduled())
-	s.mu.Unlock()
+	var started, scheduled *protos.HistoryEvent
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		require.Empty(t, s.actQueue, "queued activity must be canceled while failed")
+		inst := s.instances["id"]
+		started = inst.history[1]
+		require.NotNil(t, started.GetExecutionStarted())
+		scheduled = inst.history[2]
+		require.NotNil(t, scheduled.GetTaskScheduled())
+	}()
 
 	_, err = s.RewindInstance(ctx, &protos.RewindInstanceRequest{InstanceId: "id"})
 	require.NoError(t, err)
