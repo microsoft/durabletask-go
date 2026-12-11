@@ -33,7 +33,8 @@ func TestStreamValidatedEndOfStreamIdentity(t *testing.T) {
 		return nil
 	})
 	require.True(t, called, "events are delivered without waiting for the whole history")
-	require.ErrorContains(t, err, "missing an ExecutionStarted")
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+	require.EqualError(t, err, `history is missing an ExecutionStarted event for requested execution "execution"`)
 }
 
 func collectEvents(query api.HistoryQuery, events ...*api.HistoryEvent) (*api.OrchestrationHistory, error) {
@@ -339,7 +340,7 @@ func TestCollectExecutionIdentity(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			result, err := collectEvents(api.HistoryQuery{ExecutionID: test.requested}, test.events...)
 			if test.wantError {
-				require.ErrorContains(t, err, "execution")
+				require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 				require.Nil(t, result)
 			} else {
 				require.NoError(t, err)
@@ -347,6 +348,23 @@ func TestCollectExecutionIdentity(t *testing.T) {
 				require.Equal(t, test.events, result.Events)
 			}
 		})
+	}
+}
+
+func TestCollectExecutionMismatchKeepsMessages(t *testing.T) {
+	for _, test := range []struct {
+		requested string
+		events    []*api.HistoryEvent
+		message   string
+	}{
+		{"A", []*api.HistoryEvent{executionStarted("B")}, `history execution ID "B" does not match requested execution "A"`},
+		{"", []*api.HistoryEvent{executionStarted("A"), executionStarted("B")}, `history contains conflicting execution IDs "A" and "B"`},
+		{"", []*api.HistoryEvent{executionStarted("")}, "history ExecutionStarted event is missing an execution ID"},
+		{"A", nil, `history is missing an ExecutionStarted event for requested execution "A"`},
+	} {
+		_, err := collectEvents(api.HistoryQuery{ExecutionID: test.requested}, test.events...)
+		require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+		require.EqualError(t, err, test.message)
 	}
 }
 

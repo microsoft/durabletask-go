@@ -69,14 +69,14 @@ func StreamValidated(
 		if event.ExecutionStarted != nil || event.Type == api.HistoryEventExecutionStarted {
 			started := event.ExecutionStarted
 			if started == nil || started.ExecutionID == "" {
-				return errors.New("history ExecutionStarted event is missing an execution ID")
+				return executionMismatch("history ExecutionStarted event is missing an execution ID")
 			}
 			if normalized.ExecutionID != "" && started.ExecutionID != normalized.ExecutionID {
-				return fmt.Errorf("history execution ID %q does not match requested execution %q",
+				return executionMismatch("history execution ID %q does not match requested execution %q",
 					started.ExecutionID, normalized.ExecutionID)
 			}
 			if executionID != "" && started.ExecutionID != executionID {
-				return fmt.Errorf("history contains conflicting execution IDs %q and %q",
+				return executionMismatch("history contains conflicting execution IDs %q and %q",
 					executionID, started.ExecutionID)
 			}
 			executionID = started.ExecutionID
@@ -102,8 +102,22 @@ func StreamValidated(
 		return "", eventCount, err
 	}
 	if normalized.ExecutionID != "" && executionID == "" {
-		return "", eventCount, fmt.Errorf("history is missing an ExecutionStarted event for requested execution %q",
+		return "", eventCount, executionMismatch("history is missing an ExecutionStarted event for requested execution %q",
 			normalized.ExecutionID)
 	}
 	return executionID, eventCount, nil
+}
+
+// executionMismatchError keeps the existing message of an execution identity
+// failure and lets callers match it with api.ErrHistoryExecutionMismatch.
+type executionMismatchError struct {
+	message string
+}
+
+func (e *executionMismatchError) Error() string { return e.message }
+
+func (e *executionMismatchError) Unwrap() error { return api.ErrHistoryExecutionMismatch }
+
+func executionMismatch(format string, args ...any) error {
+	return &executionMismatchError{message: fmt.Sprintf(format, args...)}
 }
