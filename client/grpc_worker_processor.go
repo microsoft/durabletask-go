@@ -613,7 +613,12 @@ func (w *TaskHubGrpcWorker) processActivity(
 		)
 		executeCtx = dttrace.WithActivity(ctx, activityTrace)
 	}
-	result, err := w.executor.ExecuteActivity(executeCtx, api.InstanceID(request.OrchestrationInstance.InstanceId), event)
+	instance := request.GetOrchestrationInstance()
+	executeCtx = api.WithOrchestrationContextInfo(executeCtx, api.OrchestrationContextInfo{
+		InstanceID:  api.InstanceID(instance.GetInstanceId()),
+		ExecutionID: instance.GetExecutionId().GetValue(),
+	})
+	result, err := w.executor.ExecuteActivity(executeCtx, api.InstanceID(instance.GetInstanceId()), event)
 	// The span reports the activity's own outcome; whether that outcome reaches
 	// the backend does not change it. Rejected work never starts a span.
 	activityTrace.End(result, err)

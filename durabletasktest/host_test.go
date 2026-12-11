@@ -80,6 +80,175 @@ func TestActivitySequence(t *testing.T) {
 	assert.Equal(t, api.HistoryEventExecutionCompleted, history.Events[len(history.Events)-1].Type)
 }
 
+func TestActivityContextReportsDeliveredExecution(t *testing.T) {
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddActivityN("Inspect", func(ctx task.ActivityContext) (any, error) {
+		info, ok := api.OrchestrationContextInfoFromContext(ctx.Context())
+		if !ok {
+			return nil, errors.New("missing orchestration context info")
+		}
+		return info.ExecutionID, nil
+	}))
+	require.NoError(t, r.AddOrchestratorN("Generations", func(ctx *task.OrchestrationContext) (any, error) {
+		var seen []string
+		if err := ctx.GetInput(&seen); err != nil {
+			return nil, err
+		}
+		var executionID string
+		if err := ctx.CallActivity("Inspect").Await(&executionID); err != nil {
+			return nil, err
+		}
+		seen = append(seen, executionID)
+		if len(seen) < 3 {
+			ctx.ContinueAsNew(seen)
+			return nil, nil
+		}
+		return seen, nil
+	}))
+	host := durabletasktest.New(t, r)
+
+	metadata := run(t, host, "Generations", api.WithInput([]string{}))
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var seen []string
+	require.NoError(t, metadata.ReadOutput(&seen))
+	require.Len(t, seen, 3)
+	// Every activity was awaited before ContinueAsNew, so each was delivered
+	// for the execution that scheduled it.
+	for i, executionID := range seen {
+		require.NotEmpty(t, executionID, "activity of generation %d reported no execution ID", i)
+	}
+	require.NotEqual(t, seen[0], seen[1])
+	require.NotEqual(t, seen[1], seen[2])
+	require.NotEqual(t, seen[0], seen[2])
+	require.Equal(t, metadata.ExecutionID, seen[2])
+}
+
+func TestActivityContextReportsRewoundExecution(t *testing.T) {
+	var repaired atomic.Bool
+	var mu sync.Mutex
+	var delivered []string
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddActivityN("Flaky", func(ctx task.ActivityContext) (any, error) {
+		info, ok := api.OrchestrationContextInfoFromContext(ctx.Context())
+		if !ok {
+			return nil, errors.New("missing orchestration context info")
+		}
+		mu.Lock()
+		delivered = append(delivered, info.ExecutionID)
+		mu.Unlock()
+		if !repaired.Load() {
+			return nil, errors.New("dependency unavailable")
+		}
+		return nil, nil
+	}))
+	require.NoError(t, r.AddOrchestratorN("RewoundActivity", func(ctx *task.OrchestrationContext) (any, error) {
+		return nil, ctx.CallActivity("Flaky").Await(nil)
+	}))
+	host := durabletasktest.New(t, r)
+	ctx := testContext(t)
+
+	failed := run(t, host, "RewoundActivity")
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, failed.RuntimeStatus)
+	require.NotEmpty(t, failed.ExecutionID)
+
+	repaired.Store(true)
+	require.NoError(t, host.Client().RewindInstance(ctx, failed.InstanceID))
+	completed, err := host.Client().WaitForOrchestrationCompletion(ctx, failed.InstanceID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, completed.RuntimeStatus)
+	require.NotEqual(t, failed.ExecutionID, completed.ExecutionID)
+
+	mu.Lock()
+	defer mu.Unlock()
+	// The first delivery names the execution that failed. Rewind removes the
+	// failed TaskScheduled event, so the rewound execution schedules the
+	// activity again and the rerun names the new execution.
+	require.Equal(t, []string{failed.ExecutionID, completed.ExecutionID}, delivered)
+}
+
+func TestOrchestrationContextReportsOwnExecution(t *testing.T) {
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddOrchestratorN("Generations", func(ctx *task.OrchestrationContext) (any, error) {
+		var seen []string
+		if err := ctx.GetInput(&seen); err != nil {
+			return nil, err
+		}
+		info, _ := api.OrchestrationContextInfoFromContext(ctx.Context())
+		seen = append(seen, info.ExecutionID)
+		if len(seen) < 3 {
+			ctx.ContinueAsNew(seen)
+			return nil, nil
+		}
+		return seen, nil
+	}))
+	host := durabletasktest.New(t, r)
+
+	metadata := run(t, host, "Generations", api.WithInput([]string{}))
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var seen []string
+	require.NoError(t, metadata.ReadOutput(&seen))
+	require.Len(t, seen, 3)
+	for i, executionID := range seen {
+		require.NotEmpty(t, executionID, "generation %d reported no execution ID", i)
+	}
+	require.NotEqual(t, seen[0], seen[1])
+	require.NotEqual(t, seen[1], seen[2])
+	require.NotEqual(t, seen[0], seen[2])
+	require.Equal(t, metadata.ExecutionID, seen[2])
+
+	history, err := host.Client().GetOrchestrationHistory(testContext(t), metadata.InstanceID, api.HistoryQuery{})
+	require.NoError(t, err)
+	require.Equal(t, seen[2], history.ExecutionID)
+}
+
+func TestOrchestrationContextReportsRewoundExecution(t *testing.T) {
+	var repaired atomic.Bool
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddActivityN("Echo", func(ctx task.ActivityContext) (any, error) {
+		var input string
+		err := ctx.GetInput(&input)
+		return input, err
+	}))
+	require.NoError(t, r.AddActivityN("Flaky", func(task.ActivityContext) (any, error) {
+		if !repaired.Load() {
+			return nil, errors.New("dependency unavailable")
+		}
+		return nil, nil
+	}))
+	require.NoError(t, r.AddOrchestratorN("Rewound", func(ctx *task.OrchestrationContext) (any, error) {
+		info, _ := api.OrchestrationContextInfoFromContext(ctx.Context())
+		var echoed string
+		if err := ctx.CallActivity("Echo", task.WithActivityInput(info.ExecutionID)).Await(&echoed); err != nil {
+			return nil, err
+		}
+		if err := ctx.CallActivity("Flaky").Await(nil); err != nil {
+			return nil, err
+		}
+		return []string{echoed, info.ExecutionID}, nil
+	}))
+	host := durabletasktest.New(t, r)
+	ctx := testContext(t)
+
+	failed := run(t, host, "Rewound")
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, failed.RuntimeStatus)
+	require.NotEmpty(t, failed.ExecutionID)
+
+	repaired.Store(true)
+	require.NoError(t, host.Client().RewindInstance(ctx, failed.InstanceID))
+	completed, err := host.Client().WaitForOrchestrationCompletion(ctx, failed.InstanceID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, completed.RuntimeStatus)
+	var seen []string
+	require.NoError(t, completed.ReadOutput(&seen))
+	require.Len(t, seen, 2)
+	// Rewind kept Echo's result, which still carries the ID of the failed
+	// execution, while the replayed orchestrator reports the new execution.
+	require.Equal(t, failed.ExecutionID, seen[0])
+	require.NotEmpty(t, seen[1])
+	require.NotEqual(t, seen[0], seen[1])
+	require.Equal(t, completed.ExecutionID, seen[1])
+}
+
 func TestFanOutFanIn(t *testing.T) {
 	r := task.NewTaskRegistry()
 	require.NoError(t, r.AddActivityN("Square", func(ctx task.ActivityContext) (any, error) {

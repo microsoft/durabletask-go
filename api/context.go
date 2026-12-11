@@ -13,9 +13,37 @@ type ContextFields map[string]string
 
 // OrchestrationContextInfo identifies the orchestration associated with a task context.
 // Orchestrator contexts contain the full persisted identity. Activity work items
-// supply only InstanceID; the activity's own identity is in ActivityContextInfo.
+// supply only InstanceID and ExecutionID; the activity's own identity is in
+// ActivityContextInfo.
 type OrchestrationContextInfo struct {
-	InstanceID       InstanceID
+	InstanceID InstanceID
+	// ExecutionID identifies one execution of the orchestration instance.
+	//
+	// In an orchestrator context it comes from the execution's ExecutionStarted
+	// event, so replays of the execution report the same ID. ContinueAsNew and
+	// restart start an execution with a new ID. Rewind assigns a new ID even
+	// when it preserves earlier activity results, so a value derived from the
+	// ID before a rewind differs from the one derived afterwards. Replay does
+	// not compare activity inputs, so the difference does not cause a
+	// nondeterminism error.
+	//
+	// In an activity context it is the ID that the backend named on the
+	// delivered work item: the execution at delivery, not necessarily the one
+	// that scheduled the activity. For example, an activity that one execution
+	// scheduled can be delivered after ContinueAsNew with the next execution's
+	// ID, and an activity that runs during a rewind can report the old ID while
+	// its result is recorded in the rewound execution. Rewind removes a failed
+	// activity's TaskScheduled event, so the rewound execution schedules the
+	// activity again and the rerun reports the new ID.
+	//
+	// The ID is an opaque string chosen by the backend and can be empty; do not
+	// parse it or depend on its format. Use it for correlation, for example with
+	// the execution IDs in orchestration metadata and history queries, not as
+	// an idempotency key or a fencing token. An orchestrator can pass its ID as
+	// activity input to identify which execution requested the work, but that
+	// prevents a stale write only if the destination atomically rejects writes
+	// from an old execution.
+	ExecutionID      string
 	Name             string
 	Version          string
 	ParentInstanceID InstanceID

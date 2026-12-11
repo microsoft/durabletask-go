@@ -449,6 +449,102 @@ func uniqueInstanceID(prefix string) api.InstanceID {
 	return api.InstanceID(prefix + "-" + uuid.NewString())
 }
 
+func TestDTSEmulatorOrchestrationContextReportsOwnExecution(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddOrchestratorN("DTSOwnExecutionGenerations", func(ctx *task.OrchestrationContext) (any, error) {
+		var seen []string
+		if err := ctx.GetInput(&seen); err != nil {
+			return nil, err
+		}
+		info, _ := api.OrchestrationContextInfoFromContext(ctx.Context())
+		seen = append(seen, info.ExecutionID)
+		if len(seen) < 3 {
+			ctx.ContinueAsNew(seen)
+			return nil, nil
+		}
+		return seen, nil
+	}))
+	managementClient, _, _ := startEmulatorClientAndWorker(t, registry)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	instanceID, err := managementClient.ScheduleNewOrchestration(
+		ctx,
+		"DTSOwnExecutionGenerations",
+		api.WithInstanceID(uniqueInstanceID("go-own-execution")),
+		api.WithInput([]string{}),
+	)
+	require.NoError(t, err)
+	metadata, err := managementClient.WaitForOrchestrationCompletion(ctx, instanceID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var seen []string
+	require.NoError(t, metadata.ReadOutput(&seen))
+	require.Len(t, seen, 3)
+	for i, executionID := range seen {
+		require.NotEmpty(t, executionID, "generation %d reported no execution ID", i)
+	}
+	require.NotEqual(t, seen[0], seen[1])
+	require.NotEqual(t, seen[1], seen[2])
+	require.NotEqual(t, seen[0], seen[2])
+	require.Equal(t, metadata.ExecutionID, seen[2])
+
+	history, err := managementClient.GetOrchestrationHistory(ctx, instanceID, api.HistoryQuery{ExecutionID: seen[2]})
+	require.NoError(t, err)
+	require.Equal(t, seen[2], history.ExecutionID)
+}
+
+func TestDTSEmulatorActivityContextReportsDeliveredExecution(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddActivityN("DTSInspectExecution", func(ctx task.ActivityContext) (any, error) {
+		info, ok := api.OrchestrationContextInfoFromContext(ctx.Context())
+		if !ok {
+			return nil, errors.New("missing orchestration context info")
+		}
+		return info.ExecutionID, nil
+	}))
+	require.NoError(t, registry.AddOrchestratorN("DTSExecutionGenerations", func(ctx *task.OrchestrationContext) (any, error) {
+		var seen []string
+		if err := ctx.GetInput(&seen); err != nil {
+			return nil, err
+		}
+		var executionID string
+		if err := ctx.CallActivity("DTSInspectExecution").Await(&executionID); err != nil {
+			return nil, err
+		}
+		seen = append(seen, executionID)
+		if len(seen) < 3 {
+			ctx.ContinueAsNew(seen)
+			return nil, nil
+		}
+		return seen, nil
+	}))
+	managementClient, _, _ := startEmulatorClientAndWorker(t, registry)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	instanceID, err := managementClient.ScheduleNewOrchestration(
+		ctx,
+		"DTSExecutionGenerations",
+		api.WithInstanceID(uniqueInstanceID("go-activity-execution")),
+		api.WithInput([]string{}),
+	)
+	require.NoError(t, err)
+	metadata, err := managementClient.WaitForOrchestrationCompletion(ctx, instanceID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	var seen []string
+	require.NoError(t, metadata.ReadOutput(&seen))
+	require.Len(t, seen, 3)
+	// Every activity was awaited before ContinueAsNew, so each was delivered
+	// while the execution that scheduled it was current.
+	for i, executionID := range seen {
+		require.NotEmpty(t, executionID, "activity of generation %d reported no execution ID", i)
+	}
+	require.NotEqual(t, seen[0], seen[1])
+	require.NotEqual(t, seen[1], seen[2])
+	require.NotEqual(t, seen[0], seen[2])
+	require.Equal(t, metadata.ExecutionID, seen[2])
+}
+
 func TestDTSEmulatorScheduledFilteredLargePayloadWorker(t *testing.T) {
 	store := payload.NewMemoryStore()
 	options := emulatorOptions(t)

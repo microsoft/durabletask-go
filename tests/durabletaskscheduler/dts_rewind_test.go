@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,6 +144,53 @@ func TestDTSRewindRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDTSRewindActivityReportsRewoundExecution(t *testing.T) {
+	prefix := "GoRewindActivityExecution_" + uuid.NewString()
+	id := api.InstanceID(prefix)
+	var repaired atomic.Bool
+	var mu sync.Mutex
+	var delivered []string
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddActivityN(prefix+"Flaky", func(ctx task.ActivityContext) (any, error) {
+		info, ok := api.OrchestrationContextInfoFromContext(ctx.Context())
+		if !ok {
+			return nil, errors.New("missing orchestration context info")
+		}
+		mu.Lock()
+		delivered = append(delivered, info.ExecutionID)
+		mu.Unlock()
+		if !repaired.Load() {
+			return nil, errors.New("rewind dependency unavailable")
+		}
+		return nil, nil
+	}))
+	require.NoError(t, registry.AddOrchestratorN(prefix+"Leaf", func(ctx *task.OrchestrationContext) (any, error) {
+		return nil, ctx.CallActivity(prefix + "Flaky").Await(nil)
+	}))
+	client, _, _ := startEmulatorClientAndWorker(t, registry, durabletaskclient.WithAutoWorkItemFilters())
+	t.Cleanup(func() { cleanupRewindInstances(t, client, []api.InstanceID{id}) })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, err := client.ScheduleNewOrchestration(ctx, prefix+"Leaf", api.WithInstanceID(id))
+	require.NoError(t, err)
+	failed, err := client.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, failed.RuntimeStatus)
+	require.NotEmpty(t, failed.ExecutionID)
+
+	repaired.Store(true)
+	require.NoError(t, client.RewindInstance(ctx, id, api.WithRewindReason("dependency repaired")))
+	completed, err := waitForRewindRecovery(ctx, client, id, failed.ExecutionID)
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	// The first delivery names the execution that failed. Rewind removes the
+	// failed TaskScheduled event, so the rewound execution schedules the
+	// activity again and the rerun names the new execution.
+	require.Equal(t, []string{failed.ExecutionID, completed.ExecutionID}, delivered)
 }
 
 func TestDTSRewindRejectsHandledFailure(t *testing.T) {

@@ -37,6 +37,7 @@ func (ctx *OrchestrationContext) Context() context.Context {
 	}
 	return api.WithOrchestrationContextInfo(base, api.OrchestrationContextInfo{
 		InstanceID:       engine.ID,
+		ExecutionID:      engine.executionID,
 		Name:             engine.Name,
 		Version:          engine.Version,
 		ParentInstanceID: engine.parentInstanceID,
