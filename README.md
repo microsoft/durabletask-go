@@ -819,6 +819,25 @@ The in-memory service has these limits:
   signals are dropped with a warning logged through `durabletasktest.WithLogger`
   and, for a host created with `durabletasktest.New`, the test log.
 
+### Production backend parity
+
+This guidance is for users and for the people and agents who write or review changes to the in-memory service (`internal/inmemory`) or `durabletasktest`.
+
+The in-memory service simulates production backends as closely as possible. It matches the observable behavior of DTS, Azure Storage, and MSSQL, including surprising behavior and known quirks. Before you implement or review a behavior change, check how those backends behave. When they differ, follow DTS, the primary backend for this SDK, and document the difference. Don't make in-memory tests pass by assuming guarantees that production doesn't provide.
+
+Describe DTS behavior only as measured on the emulator or as documented. Don't cite service internals in docs, code comments, issues, or pull requests.
+
+DTS behavior that is surprising enough to change as a fix also gets an emulator test in `tests/durabletaskscheduler`. Put these tests in per-area files named `dts_parity_<area>_test.go`. Each test comment links the issue and the matching in-memory test. There are two kinds:
+
+- **Behavior that the in-memory service copies.** The test asserts the current DTS behavior. If it fails after an emulator upgrade, update the in-memory service to match, not only the test.
+- **DTS defects that the in-memory service deliberately doesn't copy.** The test asserts the defect, with a bounded wait. If it fails, DTS fixed the defect: remove the test and its entry from the divergence list below.
+
+PR validation pins the emulator image by digest in `.github/workflows/pr-validation.yml`, and Dependabot doesn't update that pin. Update the pin manually. A parity test that fails after a pin update is the expected signal, not flakiness.
+
+Known intentional divergences from DTS:
+
+- On the DTS emulator, rewinding a failed orchestration whose queued activity was canceled when it failed can leave the orchestration `RUNNING` indefinitely. The in-memory service instead queues outstanding activities again when it rewinds. See [#223](https://github.com/microsoft/durabletask-go/issues/223).
+
 ## Development
 
 ### Clone the repository

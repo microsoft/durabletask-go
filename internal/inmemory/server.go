@@ -4,6 +4,10 @@
 // same gRPC protocol as the Durable Task Scheduler, so the regular client and
 // worker can run against it, including durable entities and rewind. Timers fire
 // in real time.
+//
+// The service simulates production backends as closely as possible, including
+// their surprising behavior. Before you change or review its behavior, read
+// "Production backend parity" in the repository README.md.
 package inmemory
 
 import (
