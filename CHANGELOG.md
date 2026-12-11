@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Azure Blob payload reads use independent `AllowAllContainersInConfiguredAccount` and `AdditionalAccountURLs` options, with endpoint-and-container defaults shared by native token and generic location reads. Additional accounts require identity authentication and exact service endpoints. V2 token queries and fragments are ignored when resolving existing references; new v2 tokens remain credential-free, and v1 reads remain supported.
 
+- The `durabletasktest` in-memory service now assigns execution IDs for new, restarted, and continued-as-new executions as random UUIDs formatted as 32 lowercase hexadecimal characters, matching DTS and rewound executions, instead of dashed time-ordered UUIDv7 values.
+
 - SDK-created DTS connections now keep an explicit endpoint port in the gRPC `:authority`, so `https://host:8443` sends `host:8443` instead of `host`. The port is also used for TLS hostname verification, credential audiences, and cookie scope. Endpoints without a port keep their previous `:authority`, except that an IPv6 literal is now sent in brackets (`[::1]`), so cookie scope can parse it.
 
 ### Added

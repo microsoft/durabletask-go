@@ -477,6 +477,72 @@ func TestContinueAsNew(t *testing.T) {
 	assert.Equal(t, metadata.ExecutionID, history.ExecutionID)
 }
 
+func TestExecutionIDFormat(t *testing.T) {
+	var repaired atomic.Bool
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddActivityN("Flaky", func(task.ActivityContext) (any, error) {
+		if !repaired.Load() {
+			return nil, errors.New("dependency unavailable")
+		}
+		return nil, nil
+	}))
+	require.NoError(t, r.AddOrchestratorN("Counter", func(ctx *task.OrchestrationContext) (any, error) {
+		var n int
+		if err := ctx.GetInput(&n); err != nil {
+			return nil, err
+		}
+		if n < 2 {
+			ctx.ContinueAsNew(n + 1)
+			return nil, nil
+		}
+		return n, ctx.CallActivity("Flaky").Await(nil)
+	}))
+	host := durabletasktest.New(t, r)
+	ctx := testContext(t)
+	c := host.Client()
+	seen := make(map[string]string)
+	assertFormat := func(stage, executionID string) {
+		t.Helper()
+		// DTS assigns random UUIDs formatted as 32 lowercase hex characters.
+		assert.Regexp(t, `^[0-9a-f]{32}$`, executionID, stage)
+		if previous, ok := seen[executionID]; ok {
+			assert.Failf(t, "execution ID reused", "%s reused the execution ID from %s", stage, previous)
+		}
+		seen[executionID] = stage
+	}
+
+	id, err := c.ScheduleNewOrchestration(ctx, "Counter", api.WithInput(2))
+	require.NoError(t, err)
+	started, err := c.WaitForOrchestrationStart(ctx, id)
+	require.NoError(t, err)
+	assertFormat("start", started.ExecutionID)
+	failed, err := c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, failed.RuntimeStatus)
+
+	continued := run(t, host, "Counter", api.WithInput(0))
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, continued.RuntimeStatus)
+	assertFormat("ContinueAsNew", continued.ExecutionID)
+	history, err := c.GetOrchestrationHistory(ctx, continued.InstanceID, api.HistoryQuery{})
+	require.NoError(t, err)
+	assert.Equal(t, continued.ExecutionID, history.ExecutionID)
+
+	restartedID, err := c.RestartInstance(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, id, restartedID)
+	restarted, err := c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, restarted.RuntimeStatus)
+	assertFormat("restart", restarted.ExecutionID)
+
+	repaired.Store(true)
+	require.NoError(t, c.RewindInstance(ctx, id, api.WithRewindReason("repaired")))
+	rewound, err := c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, rewound.RuntimeStatus)
+	assertFormat("rewind", rewound.ExecutionID)
+}
+
 func TestTerminateSuspendAndResume(t *testing.T) {
 	r := task.NewTaskRegistry()
 	require.NoError(t, r.AddOrchestratorN("Waiter", func(ctx *task.OrchestrationContext) (any, error) {
