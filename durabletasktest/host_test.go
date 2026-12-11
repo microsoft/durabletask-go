@@ -160,8 +160,9 @@ func TestActivityContextReportsRewoundExecution(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	// The first delivery names the execution that failed. The rerun names the
-	// execution that rewind created, although the failed one scheduled it.
+	// The first delivery names the execution that failed. Rewind removes the
+	// failed TaskScheduled event, so the rewound execution schedules the
+	// activity again and the rerun names the new execution.
 	require.Equal(t, []string{failed.ExecutionID, completed.ExecutionID}, delivered)
 }
 

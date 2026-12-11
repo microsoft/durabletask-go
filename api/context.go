@@ -32,7 +32,9 @@ type OrchestrationContextInfo struct {
 	// that scheduled the activity. For example, an activity that one execution
 	// scheduled can be delivered after ContinueAsNew with the next execution's
 	// ID, and an activity that runs during a rewind can report the old ID while
-	// its result is recorded in the rewound execution.
+	// its result is recorded in the rewound execution. Rewind removes a failed
+	// activity's TaskScheduled event, so the rewound execution schedules the
+	// activity again and the rerun reports the new ID.
 	//
 	// The ID is an opaque string chosen by the backend and can be empty; do not
 	// parse it or depend on its format. Use it for correlation, for example with
