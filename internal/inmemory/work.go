@@ -103,8 +103,19 @@ func (s *Server) nextWorkItemLocked(
 			s.actQueue = slices.Delete(s.actQueue, i, i+1)
 			token := newID()
 			s.actLeases[token] = &activityLease{item: item, streamID: streamID}
+			// Like DTS, report the instance's current execution, which differs
+			// from the scheduling execution after ContinueAsNew. The lease keeps
+			// the scheduling execution, so the result is still discarded.
+			request := item.request
+			if current := item.inst.executionID; request.GetOrchestrationInstance().GetExecutionId().GetValue() != current {
+				request = proto.CloneOf(request)
+				if request.OrchestrationInstance == nil {
+					request.OrchestrationInstance = &protos.OrchestrationInstance{InstanceId: item.inst.id}
+				}
+				request.OrchestrationInstance.ExecutionId = wrapperspb.String(current)
+			}
 			return &protos.WorkItem{
-				Request:         &protos.WorkItem_ActivityRequest{ActivityRequest: item.request},
+				Request:         &protos.WorkItem_ActivityRequest{ActivityRequest: request},
 				CompletionToken: token,
 			}
 		}
@@ -300,7 +311,7 @@ func (s *Server) releaseStream(streamID uint64) {
 	for token, lease := range s.actLeases {
 		if lease.streamID == streamID {
 			delete(s.actLeases, token)
-			s.actQueue = append(s.actQueue, lease.item)
+			s.requeueActivityLocked(lease.item)
 		}
 	}
 	for token, lease := range s.entityLeases {
@@ -353,9 +364,18 @@ func (s *Server) AbandonTaskActivityWorkItem(
 		return nil, status.Error(codes.NotFound, "activity work item not found")
 	}
 	delete(s.actLeases, req.GetCompletionToken())
-	s.actQueue = append(s.actQueue, lease.item)
+	s.requeueActivityLocked(lease.item)
 	s.notifyLocked()
 	return &protos.AbandonActivityTaskResponse{}, nil
+}
+
+// requeueActivityLocked returns an abandoned activity to the queue unless its
+// instance has ended, which cancels undispatched activities.
+func (s *Server) requeueActivityLocked(item *activityItem) {
+	if isTerminal(item.inst.status) {
+		return
+	}
+	s.actQueue = append(s.actQueue, item)
 }
 
 // CompleteActivityTask records an activity result in its orchestration's inbox.
@@ -527,6 +547,10 @@ func (s *Server) applyActionsLocked(inst *instance, actions []*protos.Orchestrat
 	}
 
 	var complete *protos.CompleteOrchestrationAction
+	// Activities and timers start only if the turn leaves the execution
+	// running. Like DTS, a turn that completes or continues as new records
+	// them in history but never dispatches them.
+	var startTasks []func()
 	for _, action := range actions {
 		id := action.GetId()
 		switch a := action.GetOrchestratorActionType().(type) {
@@ -535,12 +559,14 @@ func (s *Server) applyActionsLocked(inst *instance, actions []*protos.Orchestrat
 			event := helpers.NewTaskScheduledEvent(id, task.GetName(), task.GetVersion(), task.GetInput(), task.GetParentTraceContext())
 			event.GetTaskScheduled().Tags = task.GetTags()
 			inst.history = append(inst.history, event)
-			s.queueActivityLocked(inst, id, event.GetTaskScheduled())
+			startTasks = append(startTasks, func() { s.queueActivityLocked(inst, id, event.GetTaskScheduled()) })
 		case *protos.OrchestratorAction_CreateTimer:
 			fireAt := a.CreateTimer.GetFireAt()
 			inst.history = append(inst.history, helpers.NewTimerCreatedEvent(id, fireAt))
-			s.startTimerLocked(inst, fireAt.AsTime(), func() {
-				s.deliverLocked(inst, helpers.NewTimerFiredEvent(id, fireAt, nil))
+			startTasks = append(startTasks, func() {
+				s.startTimerLocked(inst, fireAt.AsTime(), func() {
+					s.deliverLocked(inst, helpers.NewTimerFiredEvent(id, fireAt, nil))
+				})
 			})
 		case *protos.OrchestratorAction_CreateSubOrchestration:
 			s.createSubOrchestrationLocked(inst, id, a.CreateSubOrchestration)
@@ -569,6 +595,11 @@ func (s *Server) applyActionsLocked(inst *instance, actions []*protos.Orchestrat
 	})
 
 	if complete == nil {
+		if !isTerminal(inst.status) {
+			for _, start := range startTasks {
+				start()
+			}
+		}
 		return
 	}
 	if complete.GetOrchestrationStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW {
@@ -690,6 +721,10 @@ func (s *Server) completeLocked(
 ) {
 	now := time.Now()
 	inst.stopTimers()
+	// Like DTS, cancel activities that haven't been dispatched. Running
+	// activities finish, and their results are discarded or, for a failed
+	// instance, kept for rewind. Rewind queues canceled activities again.
+	s.actQueue = slices.DeleteFunc(s.actQueue, func(item *activityItem) bool { return item.inst == inst })
 	inst.status = runtimeStatus
 	inst.output = output
 	inst.failure = failure

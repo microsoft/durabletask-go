@@ -1173,3 +1173,93 @@ func TestWorkItemFiltersMatchWorkerSemantics(t *testing.T) {
 		Orchestrations: []*protos.OrchestrationFilter{{Name: helpers.RejectAllWorkItemFilterName}},
 	}, inst), "the reject-all sentinel must remain honored")
 }
+
+// Matches the DTS emulator; see
+// TestDTSParityActivityQueuedBeforeContinueAsNewUsesNewExecution.
+func TestActivityQueuedBeforeContinueAsNewUsesCurrentExecution(t *testing.T) {
+	s := NewServer()
+	defer s.Close()
+	ctx := context.Background()
+	_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "id", Name: "orchestrator"})
+	require.NoError(t, err)
+	inst := s.instances["id"]
+	scheduleTask := func(name string) *protos.OrchestratorAction {
+		return &protos.OrchestratorAction{Id: 0, OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+			ScheduleTask: &protos.ScheduleTaskAction{Name: name},
+		}}
+	}
+	complete := func(actions ...*protos.OrchestratorAction) {
+		t.Helper()
+		item := s.nextWorkItemLocked(nil, 1, workItemLimits{activities: 1})
+		require.NotNil(t, item.GetOrchestratorRequest())
+		_, err := s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+			CompletionToken: item.GetCompletionToken(), Actions: actions,
+		})
+		require.NoError(t, err)
+	}
+
+	complete(scheduleTask("Q"))
+	first := inst.executionID
+	queued := s.actQueue[0].request
+	_, err = s.RaiseEvent(ctx, &protos.RaiseEventRequest{InstanceId: "id", Name: "next"})
+	require.NoError(t, err)
+	complete(&protos.OrchestratorAction{OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+		CompleteOrchestration: &protos.CompleteOrchestrationAction{
+			OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW,
+		},
+	}})
+	second := inst.executionID
+	require.NotEqual(t, first, second)
+	complete(scheduleTask("R"))
+
+	q := s.nextWorkItemLocked(nil, 1, workItemLimits{activities: 1})
+	require.Equal(t, "Q", q.GetActivityRequest().GetName())
+	require.Equal(t, second, q.GetActivityRequest().GetOrchestrationInstance().GetExecutionId().GetValue())
+	require.Equal(t, first, queued.GetOrchestrationInstance().GetExecutionId().GetValue(), "the queued request isn't mutated")
+	_, err = s.CompleteActivityTask(ctx, &protos.ActivityResponse{CompletionToken: q.GetCompletionToken(), Result: wrapperspb.String(`"Q"`)})
+	require.NoError(t, err)
+	require.Empty(t, inst.pending, "the replaced execution's result is discarded")
+
+	r := s.nextWorkItemLocked(nil, 1, workItemLimits{activities: 1})
+	require.Equal(t, "R", r.GetActivityRequest().GetName())
+	require.Equal(t, second, r.GetActivityRequest().GetOrchestrationInstance().GetExecutionId().GetValue())
+	_, err = s.CompleteActivityTask(ctx, &protos.ActivityResponse{CompletionToken: r.GetCompletionToken(), Result: wrapperspb.String(`"R"`)})
+	require.NoError(t, err)
+	require.Len(t, inst.pending, 1)
+	require.Equal(t, int32(0), inst.pending[0].GetTaskCompleted().GetTaskScheduledId())
+	require.Equal(t, `"R"`, inst.pending[0].GetTaskCompleted().GetResult().GetValue())
+}
+
+func TestAbandonedActivityIsCanceledAfterInstanceEnds(t *testing.T) {
+	s := NewServer()
+	defer s.Close()
+	ctx := context.Background()
+	_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "id", Name: "orchestrator"})
+	require.NoError(t, err)
+	item := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+	_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+		CompletionToken: item.GetCompletionToken(),
+		Actions: []*protos.OrchestratorAction{{OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+			ScheduleTask: &protos.ScheduleTaskAction{Name: "activity"},
+		}}},
+	})
+	require.NoError(t, err)
+	activity := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+	require.NotNil(t, activity.GetActivityRequest())
+	_, err = s.TerminateInstance(ctx, &protos.TerminateRequest{InstanceId: "id"})
+	require.NoError(t, err)
+	terminate := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+	_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+		CompletionToken: terminate.GetCompletionToken(),
+		Actions: []*protos.OrchestratorAction{{OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+			CompleteOrchestration: &protos.CompleteOrchestrationAction{
+				OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED,
+			},
+		}}},
+	})
+	require.NoError(t, err)
+
+	_, err = s.AbandonTaskActivityWorkItem(ctx, &protos.AbandonActivityTaskRequest{CompletionToken: activity.GetCompletionToken()})
+	require.NoError(t, err)
+	require.Empty(t, s.actQueue)
+}
