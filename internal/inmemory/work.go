@@ -97,6 +97,10 @@ func (s *Server) nextWorkItemLocked(
 	}
 	if streamHasCapacity(limits.activities, countActivityLeases(s.actLeases, streamID)) {
 		for i, item := range s.actQueue {
+			if s.instances[item.inst.id] != item.inst || isTerminal(item.inst.status) {
+				s.actQueue = slices.Delete(s.actQueue, i, i+1)
+				return s.nextWorkItemLocked(filters, streamID, limits)
+			}
 			if !matchesActivityFilter(filters, item.request) {
 				continue
 			}
@@ -300,7 +304,7 @@ func (s *Server) releaseStream(streamID uint64) {
 	for token, lease := range s.actLeases {
 		if lease.streamID == streamID {
 			delete(s.actLeases, token)
-			s.actQueue = append(s.actQueue, lease.item)
+			s.requeueActivityLocked(lease.item)
 		}
 	}
 	for token, lease := range s.entityLeases {
@@ -353,9 +357,17 @@ func (s *Server) AbandonTaskActivityWorkItem(
 		return nil, status.Error(codes.NotFound, "activity work item not found")
 	}
 	delete(s.actLeases, req.GetCompletionToken())
-	s.actQueue = append(s.actQueue, lease.item)
+	s.requeueActivityLocked(lease.item)
 	s.notifyLocked()
 	return &protos.AbandonActivityTaskResponse{}, nil
+}
+
+func (s *Server) requeueActivityLocked(item *activityItem) {
+	inst := item.inst
+	if s.instances[inst.id] != inst || isTerminal(inst.status) {
+		return
+	}
+	s.actQueue = append(s.actQueue, item)
 }
 
 // CompleteActivityTask records an activity result in its orchestration's inbox.
@@ -696,6 +708,7 @@ func (s *Server) completeLocked(
 	inst.completedAt = now
 	inst.updatedAt = now
 	inst.rewind = nil
+	s.dropQueuedActivitiesLocked(inst)
 	if runtimeStatus == protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED {
 		// Retain results for rewind, but not suspend, resume, or terminate
 		// requests: the failure superseded them, and rewind restarts the
@@ -743,6 +756,22 @@ func (s *Server) completeLocked(
 	} else {
 		s.deliverLocked(parent, event)
 	}
+}
+
+// dropQueuedActivitiesLocked removes undispatched activities for inst when it
+// reaches a terminal state so workers never run canceled work. Leased
+// activities keep running; rewind re-queues outstanding tasks from history.
+func (s *Server) dropQueuedActivitiesLocked(inst *instance) {
+	queue := s.actQueue
+	kept := queue[:0]
+	for _, item := range queue {
+		if item.inst == inst {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	clear(queue[len(kept):])
+	s.actQueue = kept
 }
 
 func (inst *instance) recordChildResult(event *protos.HistoryEvent, child *instance) {

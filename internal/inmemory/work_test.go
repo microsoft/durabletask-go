@@ -1173,3 +1173,290 @@ func TestWorkItemFiltersMatchWorkerSemantics(t *testing.T) {
 		Orchestrations: []*protos.OrchestrationFilter{{Name: helpers.RejectAllWorkItemFilterName}},
 	}, inst), "the reject-all sentinel must remain honored")
 }
+
+func TestTerminalTransitionDropsQueuedActivities(t *testing.T) {
+	for _, status := range []protos.OrchestrationStatus{
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED,
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED,
+	} {
+		t.Run(status.String(), func(t *testing.T) {
+			s := NewServer()
+			defer s.Close()
+			ctx := t.Context()
+
+			_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "target", Name: "orchestrator"})
+			require.NoError(t, err)
+			_, err = s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "other", Name: "orchestrator"})
+			require.NoError(t, err)
+
+			s.mu.Lock()
+			targetStart := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+			otherStart := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+			s.mu.Unlock()
+			require.Equal(t, "target", targetStart.GetOrchestratorRequest().GetInstanceId())
+			require.Equal(t, "other", otherStart.GetOrchestratorRequest().GetInstanceId())
+
+			// Schedule an unrelated activity on "other" so we verify only the terminal
+			// instance's queued activities are removed.
+			_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+				CompletionToken: otherStart.GetCompletionToken(),
+				Actions: []*protos.OrchestratorAction{{
+					Id: 0,
+					OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+						ScheduleTask: &protos.ScheduleTaskAction{Name: "other-activity"},
+					},
+				}},
+			})
+			require.NoError(t, err)
+
+			actions := []*protos.OrchestratorAction{{
+				Id: 0,
+				OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+					ScheduleTask: &protos.ScheduleTaskAction{Name: "target-activity"},
+				},
+			}}
+			if status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED ||
+				status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED {
+				actions = append(actions, &protos.OrchestratorAction{
+					Id: 1,
+					OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+						CompleteOrchestration: &protos.CompleteOrchestrationAction{
+							OrchestrationStatus: status,
+							Result:              wrapperspb.String(`"done"`),
+							FailureDetails:      failureDetails("boom", "failed"),
+						},
+					},
+				})
+			}
+			_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+				CompletionToken: targetStart.GetCompletionToken(),
+				Actions:         actions,
+			})
+			require.NoError(t, err)
+
+			if status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED {
+				_, err = s.TerminateInstance(ctx, &protos.TerminateRequest{InstanceId: "target"})
+				require.NoError(t, err)
+				s.mu.Lock()
+				termTurn := s.nextWorkItemLocked(nil, 1, workItemLimits{activities: 0})
+				s.mu.Unlock()
+				// Pull the orchestration work item while keeping activities undispatched
+				// by filtering activities out.
+				if termTurn == nil || termTurn.GetOrchestratorRequest() == nil {
+					s.mu.Lock()
+					termTurn = s.nextWorkItemLocked(&protos.WorkItemFilters{
+						Activities: []*protos.ActivityFilter{{Name: helpers.RejectAllWorkItemFilterName}},
+					}, 1, workItemLimits{})
+					s.mu.Unlock()
+				}
+				require.NotNil(t, termTurn)
+				require.NotNil(t, termTurn.GetOrchestratorRequest())
+				_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+					CompletionToken: termTurn.GetCompletionToken(),
+					Actions: []*protos.OrchestratorAction{{
+						Id: 1,
+						OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+							CompleteOrchestration: &protos.CompleteOrchestrationAction{
+								OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED,
+							},
+						},
+					}},
+				})
+				require.NoError(t, err)
+			}
+
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			require.Len(t, s.actQueue, 1, "terminal instance's queued activity must be removed")
+			assert.Equal(t, "other", s.actQueue[0].inst.id)
+			assert.Equal(t, "other-activity", s.actQueue[0].request.GetName())
+		})
+	}
+}
+
+func TestTerminalTransitionAllowsInFlightActivityButPreventsRequeue(t *testing.T) {
+	for _, releaseMode := range []string{"abandon", "stream-close", "complete"} {
+		t.Run(releaseMode, func(t *testing.T) {
+			s := NewServer()
+			defer s.Close()
+			ctx := t.Context()
+
+			_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "id", Name: "orchestrator"})
+			require.NoError(t, err)
+			s.mu.Lock()
+			turn := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+			s.mu.Unlock()
+			require.NotNil(t, turn.GetOrchestratorRequest())
+
+			_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+				CompletionToken: turn.GetCompletionToken(),
+				Actions: []*protos.OrchestratorAction{{
+					Id: 0,
+					OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+						ScheduleTask: &protos.ScheduleTaskAction{Name: "in-flight"},
+					},
+				}},
+			})
+			require.NoError(t, err)
+
+			stream, closeStream := openTestStream(t, s)
+			actItem := stream.receive(t)
+			require.NotNil(t, actItem.GetActivityRequest())
+
+			// Complete the orchestration while the activity is leased on the stream.
+			_, err = s.RaiseEvent(ctx, &protos.RaiseEventRequest{InstanceId: "id", Name: "finish"})
+			require.NoError(t, err)
+			orchTurn := stream.receive(t)
+			require.NotNil(t, orchTurn.GetOrchestratorRequest())
+			_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+				CompletionToken: orchTurn.GetCompletionToken(),
+				Actions: []*protos.OrchestratorAction{{
+					Id: 1,
+					OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+						CompleteOrchestration: &protos.CompleteOrchestrationAction{
+							OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED,
+							Result:              wrapperspb.String(`"done"`),
+						},
+					},
+				}},
+			})
+			require.NoError(t, err)
+
+			switch releaseMode {
+			case "abandon":
+				_, err = s.AbandonTaskActivityWorkItem(ctx, &protos.AbandonActivityTaskRequest{
+					CompletionToken: actItem.GetCompletionToken(),
+				})
+				require.NoError(t, err)
+				s.mu.Lock()
+				assert.Empty(t, s.actQueue, "abandoned activity of a terminal instance must not be requeued")
+				s.mu.Unlock()
+			case "stream-close":
+				closeStream()
+				s.mu.Lock()
+				assert.Empty(t, s.actQueue, "released activity of a terminal instance must not be requeued")
+				s.mu.Unlock()
+			case "complete":
+				_, err = s.CompleteActivityTask(ctx, &protos.ActivityResponse{
+					CompletionToken: actItem.GetCompletionToken(),
+					Result:          wrapperspb.String(`"ignored"`),
+				})
+				require.NoError(t, err)
+				s.mu.Lock()
+				assert.Empty(t, s.instances["id"].pending)
+				s.mu.Unlock()
+			}
+		})
+	}
+}
+
+func TestContinueAsNewPreservesPreexistingQueuedActivities(t *testing.T) {
+	s := NewServer()
+	defer s.Close()
+	ctx := t.Context()
+
+	_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "id", Name: "orchestrator"})
+	require.NoError(t, err)
+	s.mu.Lock()
+	turn1 := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+	s.mu.Unlock()
+	_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+		CompletionToken: turn1.GetCompletionToken(),
+		Actions: []*protos.OrchestratorAction{{
+			Id: 0,
+			OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+				ScheduleTask: &protos.ScheduleTaskAction{Name: "pre-can-activity"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+
+	_, err = s.RaiseEvent(ctx, &protos.RaiseEventRequest{InstanceId: "id", Name: "can"})
+	require.NoError(t, err)
+	s.mu.Lock()
+	turn2 := s.nextWorkItemLocked(&protos.WorkItemFilters{
+		Activities: []*protos.ActivityFilter{{Name: helpers.RejectAllWorkItemFilterName}},
+	}, 1, workItemLimits{})
+	s.mu.Unlock()
+	require.NotNil(t, turn2.GetOrchestratorRequest())
+
+	_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+		CompletionToken: turn2.GetCompletionToken(),
+		Actions: []*protos.OrchestratorAction{{
+			Id: 1,
+			OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+				CompleteOrchestration: &protos.CompleteOrchestrationAction{
+					OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW,
+				},
+			},
+		}},
+	})
+	require.NoError(t, err)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Len(t, s.actQueue, 1)
+	assert.Equal(t, "pre-can-activity", s.actQueue[0].request.GetName())
+}
+
+func TestFailedInstanceRewindRequeuesCanceledActivity(t *testing.T) {
+	s := NewServer()
+	defer s.Close()
+	ctx := t.Context()
+
+	_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "id", Name: "orchestrator"})
+	require.NoError(t, err)
+	s.mu.Lock()
+	turn1 := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+	s.mu.Unlock()
+	require.NotNil(t, turn1.GetOrchestratorRequest())
+
+	// Schedule an activity in the same turn that fails the orchestration.
+	_, err = s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+		CompletionToken: turn1.GetCompletionToken(),
+		Actions: []*protos.OrchestratorAction{
+			{
+				Id: 0,
+				OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+					ScheduleTask: &protos.ScheduleTaskAction{Name: "pending-work"},
+				},
+			},
+			{
+				Id: 1,
+				OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+					CompleteOrchestration: &protos.CompleteOrchestrationAction{
+						OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
+						FailureDetails:      failureDetails("boom", "failed"),
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	var started, scheduled *protos.HistoryEvent
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		require.Empty(t, s.actQueue, "queued activity must be canceled while failed")
+		inst := s.instances["id"]
+		started = inst.history[1]
+		require.NotNil(t, started.GetExecutionStarted())
+		scheduled = inst.history[2]
+		require.NotNil(t, scheduled.GetTaskScheduled())
+	}()
+
+	_, err = s.RewindInstance(ctx, &protos.RewindInstanceRequest{InstanceId: "id"})
+	require.NoError(t, err)
+	s.mu.Lock()
+	rewindTurn := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+	s.mu.Unlock()
+	finishTestRewind(t, s, rewindTurn, started, "renewed", scheduled)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Len(t, s.actQueue, 1, "rewind must re-queue outstanding activity from history")
+	assert.Equal(t, "pending-work", s.actQueue[0].request.GetName())
+	assert.Equal(t, "renewed", s.actQueue[0].executionID)
+}
