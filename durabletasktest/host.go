@@ -3,7 +3,10 @@
 // A [Host] starts an in-memory Durable Task service, a worker for the
 // orchestrators, activities, and entities in a [task.TaskRegistry], and a client
 // connected to the same service. Communication uses an in-memory gRPC
-// transport, so no network ports or external services are required.
+// transport, so no network ports or external services are required. A test
+// that needs a network address, for a worker in another process or for its
+// own client with interceptors or other dial options, gives the host a
+// listener with [WithListener] and connects to [Host.Address].
 //
 //	registry := task.NewTaskRegistry()
 //	registry.AddOrchestratorN("Greeting", greeting)
@@ -79,6 +82,7 @@ type options struct {
 	workerOptions       []client.TaskHubGrpcWorkerOption
 	clientOptions       []client.TaskHubGrpcClientOption
 	reportDroppedSignal func(message string)
+	listener            net.Listener
 }
 
 // WithLogger sets the logger used by the worker, client, and in-memory
@@ -99,14 +103,33 @@ func WithClientOptions(opts ...client.TaskHubGrpcClientOption) Option {
 	return func(o *options) { o.clientOptions = append(o.clientOptions, opts...) }
 }
 
+// WithListener serves the host's in-memory service on listener instead of
+// the in-memory transport, so that clients and workers outside the host can
+// connect to [Host.Address]: a worker in another process, or a test's own
+// client with interceptors or other dial options. The host's own client and
+// worker connect through the listener too. Connections are plaintext gRPC,
+// as on the in-memory transport. The host takes ownership of the listener: it
+// closes it when the host closes, or when [NewHost] fails.
+//
+// The .NET SDK's in-process test host always serves on a local TCP port,
+// which DurableTaskTestHostOptions.Port chooses; this host uses the
+// in-memory transport unless it is given a listener.
+func WithListener(listener net.Listener) Option {
+	return func(o *options) { o.listener = listener }
+}
+
 // Host is an in-process Durable Task service with a running worker and a client.
 type Host struct {
-	backend    *inmemory.Server
-	server     *grpc.Server
-	listener   *bufconn.Listener
-	clientConn *grpc.ClientConn
-	client     *client.TaskHubGrpcClient
-	worker     *client.TaskHubGrpcWorker
+	backend  *inmemory.Server
+	server   *grpc.Server
+	listener net.Listener
+	// dialContext connects to listener; address is the listener's address
+	// when it is not the in-memory transport.
+	dialContext func(context.Context, string) (net.Conn, error)
+	address     string
+	clientConn  *grpc.ClientConn
+	client      *client.TaskHubGrpcClient
+	worker      *client.TaskHubGrpcWorker
 }
 
 // New starts a [Host] for a test and closes it when the test and its subtests finish.
@@ -134,25 +157,38 @@ func New(tb testing.TB, registry *task.TaskRegistry, opts ...Option) *Host {
 // NewHost starts an in-memory service and a worker for the registry. Call
 // [Host.Close] to stop it. ctx bounds startup only.
 func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (*Host, error) {
+	o := options{logger: api.NewSlogLogger(slog.New(slog.DiscardHandler))}
+	for _, configure := range opts {
+		configure(&o)
+	}
 	if registry == nil {
+		closeListener(o.listener)
 		return nil, errors.New("task registry is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		closeListener(o.listener)
 		return nil, err
-	}
-	o := options{logger: api.NewSlogLogger(slog.New(slog.DiscardHandler))}
-	for _, configure := range opts {
-		configure(&o)
 	}
 
 	h := &Host{
 		backend: inmemory.NewServer(inmemory.WithLogger(o.logger),
 			inmemory.WithDroppedSignalReporter(o.reportDroppedSignal)),
-		server:   grpc.NewServer(inmemory.ServerOptions()...),
-		listener: bufconn.Listen(bufferSize),
+		server: grpc.NewServer(inmemory.ServerOptions()...),
+	}
+	if o.listener != nil {
+		addr := o.listener.Addr()
+		h.listener, h.address = o.listener, addr.String()
+		h.dialContext = func(ctx context.Context, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, addr.Network(), addr.String())
+		}
+	} else {
+		inMemory := bufconn.Listen(bufferSize)
+		h.listener = inMemory
+		h.dialContext = func(ctx context.Context, _ string) (net.Conn, error) { return inMemory.DialContext(ctx) }
 	}
 	h.backend.Register(h.server)
 	go func() { _ = h.server.Serve(h.listener) }()
@@ -260,16 +296,20 @@ func (c *startupContext) cancelLocked(err error) {
 func (h *Host) dial() (*grpc.ClientConn, error) {
 	conn, err := grpc.NewClient(
 		"passthrough:///durabletasktest",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return h.listener.DialContext(ctx)
-		}),
+		grpc.WithContextDialer(h.dialContext),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxReceiveMessageSize)),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create in-memory connection: %w", err)
+		return nil, fmt.Errorf("failed to create a connection to the test host: %w", err)
 	}
 	return conn, nil
+}
+
+func closeListener(listener net.Listener) {
+	if listener != nil {
+		_ = listener.Close()
+	}
 }
 
 // Client returns a client connected to the host's in-memory service.
@@ -277,7 +317,15 @@ func (h *Host) Client() *client.TaskHubGrpcClient {
 	return h.client
 }
 
-// Close stops the worker and the in-memory service. All orchestration state is discarded.
+// Address returns the network address of the listener given with
+// [WithListener], as its Addr method reports it, or "" when the host uses
+// the in-memory transport.
+func (h *Host) Address() string {
+	return h.address
+}
+
+// Close stops the worker and the in-memory service, and closes the listener
+// given with [WithListener]. All orchestration state is discarded.
 // If ctx ends before in-flight work items finish, they are canceled.
 func (h *Host) Close(ctx context.Context) error {
 	err := h.worker.Shutdown(ctx)
