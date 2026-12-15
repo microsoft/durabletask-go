@@ -524,14 +524,16 @@ func countsTowardTurnBudget(event *protos.HistoryEvent) bool {
 }
 
 func (s *Server) applyActionsLocked(inst *instance, actions []*protos.OrchestratorAction) {
+	var complete *protos.CompleteOrchestrationAction
 	for _, action := range actions {
 		switch a := action.GetOrchestratorActionType().(type) {
 		case *protos.OrchestratorAction_ScheduleTask,
 			*protos.OrchestratorAction_CreateTimer,
 			*protos.OrchestratorAction_CreateSubOrchestration,
 			*protos.OrchestratorAction_SendEvent,
-			*protos.OrchestratorAction_TerminateOrchestration,
-			*protos.OrchestratorAction_CompleteOrchestration:
+			*protos.OrchestratorAction_TerminateOrchestration:
+		case *protos.OrchestratorAction_CompleteOrchestration:
+			complete = a.CompleteOrchestration
 		case *protos.OrchestratorAction_SendEntityMessage:
 			if err := validateEntityMessage(a.SendEntityMessage); err != nil {
 				failure := failureDetails("InvalidEntityMessage", "%v", err)
@@ -546,11 +548,10 @@ func (s *Server) applyActionsLocked(inst *instance, actions []*protos.Orchestrat
 		}
 	}
 
-	var complete *protos.CompleteOrchestrationAction
 	// Activities and timers start only if the turn leaves the execution
 	// running. Like DTS, a turn that completes or continues as new records
 	// them in history but never dispatches them.
-	var startTasks []func()
+	startTasks := complete == nil && !isTerminal(inst.status)
 	for _, action := range actions {
 		id := action.GetId()
 		switch a := action.GetOrchestratorActionType().(type) {
@@ -559,15 +560,17 @@ func (s *Server) applyActionsLocked(inst *instance, actions []*protos.Orchestrat
 			event := helpers.NewTaskScheduledEvent(id, task.GetName(), task.GetVersion(), task.GetInput(), task.GetParentTraceContext())
 			event.GetTaskScheduled().Tags = task.GetTags()
 			inst.history = append(inst.history, event)
-			startTasks = append(startTasks, func() { s.queueActivityLocked(inst, id, event.GetTaskScheduled()) })
+			if startTasks {
+				s.queueActivityLocked(inst, id, event.GetTaskScheduled())
+			}
 		case *protos.OrchestratorAction_CreateTimer:
 			fireAt := a.CreateTimer.GetFireAt()
 			inst.history = append(inst.history, helpers.NewTimerCreatedEvent(id, fireAt))
-			startTasks = append(startTasks, func() {
+			if startTasks {
 				s.startTimerLocked(inst, fireAt.AsTime(), func() {
 					s.deliverLocked(inst, helpers.NewTimerFiredEvent(id, fireAt, nil))
 				})
-			})
+			}
 		case *protos.OrchestratorAction_CreateSubOrchestration:
 			s.createSubOrchestrationLocked(inst, id, a.CreateSubOrchestration)
 		case *protos.OrchestratorAction_SendEvent:
@@ -584,8 +587,6 @@ func (s *Server) applyActionsLocked(inst *instance, actions []*protos.Orchestrat
 			}
 		case *protos.OrchestratorAction_SendEntityMessage:
 			s.sendEntityMessageLocked(inst, id, a.SendEntityMessage)
-		case *protos.OrchestratorAction_CompleteOrchestration:
-			complete = a.CompleteOrchestration
 		}
 	}
 	inst.history = append(inst.history, &protos.HistoryEvent{
@@ -595,11 +596,6 @@ func (s *Server) applyActionsLocked(inst *instance, actions []*protos.Orchestrat
 	})
 
 	if complete == nil {
-		if !isTerminal(inst.status) {
-			for _, start := range startTasks {
-				start()
-			}
-		}
 		return
 	}
 	if complete.GetOrchestrationStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW {

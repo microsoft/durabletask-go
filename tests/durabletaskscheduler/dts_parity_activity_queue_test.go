@@ -82,7 +82,8 @@ func (s *activityQueueScenario) schedule(ctx context.Context, orchestrator strin
 	return id
 }
 
-// startActivities starts the activity-only worker.
+// startActivities starts the activity-only worker. It runs one activity at a
+// time, so activities complete in dispatch order.
 func (s *activityQueueScenario) startActivities() {
 	s.t.Helper()
 	options := *s.options
@@ -96,7 +97,8 @@ func (s *activityQueueScenario) startActivities() {
 		}
 		return &activityRecordingStream{ClientStream: stream, scenario: s}, nil
 	})
-	startEmulatorWithOptions(s.t, &options, s.activities, durabletaskclient.WithAutoWorkItemFilters())
+	startEmulatorWithOptions(s.t, &options, s.activities, durabletaskclient.WithAutoWorkItemFilters(),
+		durabletaskclient.WithMaxConcurrentActivityWorkItems(1))
 }
 
 func (s *activityQueueScenario) record(request *protos.ActivityRequest) {
@@ -278,7 +280,11 @@ func TestDTSParityContinueAsNewTurnDiscardsActivities(t *testing.T) {
 				ctx.ContinueAsNew(1)
 				return nil, nil
 			}
-			return nil, ctx.CallActivity(prefix + "Control").Await(nil)
+			if err := ctx.CallActivity(prefix + "Control").Await(nil); err != nil {
+				return nil, err
+			}
+			// Stay running, so terminal cleanup can't hide a surviving Target.
+			return nil, ctx.WaitForSingleEvent("end", -1).Await(nil)
 		}))
 	}, "Target", "Control")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -287,8 +293,17 @@ func TestDTSParityContinueAsNewTurnDiscardsActivities(t *testing.T) {
 	id := s.schedule(ctx, "Orchestrator", api.WithInput(0))
 	s.waitForScheduled(ctx, id, "Control", "")
 	s.startActivities()
-	s.runControl(ctx, id)
+	// Target would be queued ahead of Control.
+	require.Eventually(t, func() bool { return s.callCount("Control") > 0 }, 30*time.Second, 50*time.Millisecond)
 	s.requireNotRun("Target")
+	metadata, err := s.client.FetchOrchestrationMetadata(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_RUNNING, metadata.RuntimeStatus)
+
+	require.NoError(t, s.client.RaiseEvent(ctx, id, "end"))
+	metadata, err = s.client.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
 }
 
 // TestDTSParityActivityQueuedBeforeContinueAsNewUsesNewExecution pins that an
@@ -307,7 +322,7 @@ func TestDTSParityActivityQueuedBeforeContinueAsNewUsesNewExecution(t *testing.T
 			}
 			if generation == 0 {
 				ctx.CallActivity(prefix + "Queued") // task ID 0
-				if err := ctx.CreateTimer(time.Second).Await(nil); err != nil {
+				if err := ctx.WaitForSingleEvent("next", -1).Await(nil); err != nil {
 					return nil, err
 				}
 				ctx.ContinueAsNew(1)
@@ -323,8 +338,11 @@ func TestDTSParityActivityQueuedBeforeContinueAsNewUsesNewExecution(t *testing.T
 
 	id := s.schedule(ctx, "Orchestrator", api.WithInput(0))
 	first := s.waitForScheduled(ctx, id, "Queued", "")
+	require.NoError(t, s.client.RaiseEvent(ctx, id, "next"))
 	second := s.waitForScheduled(ctx, id, "Current", first)
 
+	// With one activity slot, Queued completes while Current is still pending,
+	// so a stale result would be applied to the new execution's task 0.
 	s.startActivities()
 	metadata, err := s.client.WaitForOrchestrationCompletion(ctx, id)
 	require.NoError(t, err)
@@ -341,14 +359,18 @@ func TestDTSParityActivityQueuedBeforeContinueAsNewUsesNewExecution(t *testing.T
 // failed orchestration whose queued activity was canceled at the failure
 // leaves it RUNNING, because the canceled activity is never scheduled again.
 // The in-memory host schedules it again, so the rewind completes; see
-// TestRewindRunsActivityCanceledByFailure in durabletasktest and
-// https://github.com/microsoft/durabletask-go/issues/223.
+// TestRewindRunsActivityCanceledByFailure in durabletasktest,
+// https://github.com/microsoft/durabletask-go/issues/223, and the entry in
+// the divergence list under "Production backend parity" in README.md.
 //
-// If this test fails, DTS fixed the defect: delete this test and remove the
-// divergence note from the "Production backend parity" section of README.md.
+// A failure here usually means DTS fixed the defect, but it can also mean a
+// metadata fetch failed. Before you delete this test and its README entry,
+// confirm on the emulator that DTS schedules the activity again and that the
+// rewind completes.
 func TestDTSDivergenceRewindAfterCanceledQueuedActivityStaysRunning(t *testing.T) {
 	var repaired atomic.Bool
 	s := newActivityQueueScenario(t, func(prefix string, r *task.TaskRegistry) {
+		registerControl(t, prefix, r)
 		require.NoError(t, r.AddOrchestratorN(prefix+"Orchestrator", func(ctx *task.OrchestrationContext) (any, error) {
 			target := ctx.CallActivity(prefix + "Target")
 			if err := ctx.WaitForSingleEvent("end", -1).Await(nil); err != nil {
@@ -361,27 +383,31 @@ func TestDTSDivergenceRewindAfterCanceledQueuedActivityStaysRunning(t *testing.T
 			err := target.Await(&result)
 			return result, err
 		}))
-	}, "Target")
+	}, "Target", "Control")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	id := s.schedule(ctx, "Orchestrator")
 	s.waitForScheduled(ctx, id, "Target", "")
 	require.NoError(t, s.client.RaiseEvent(ctx, id, "end"))
-	metadata, err := s.client.WaitForOrchestrationCompletion(ctx, id)
+	failed, err := s.client.WaitForOrchestrationCompletion(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, api.RUNTIME_STATUS_FAILED, metadata.RuntimeStatus)
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, failed.RuntimeStatus)
 	s.startActivities()
 
 	repaired.Store(true)
 	require.NoError(t, s.client.RewindInstance(ctx, id))
 	require.Eventually(t, func() bool {
 		current, fetchErr := s.client.FetchOrchestrationMetadata(ctx, id)
-		return fetchErr == nil && current.RuntimeStatus == api.RUNTIME_STATUS_RUNNING
+		return fetchErr == nil && current.ExecutionID != failed.ExecutionID &&
+			current.RuntimeStatus == api.RUNTIME_STATUS_RUNNING
 	}, 30*time.Second, 50*time.Millisecond)
+	// Prove the activity worker is receiving work before observing.
+	s.runControl(ctx, s.schedule(ctx, "Control"))
 	require.Never(t, func() bool {
 		current, fetchErr := s.client.FetchOrchestrationMetadata(ctx, id)
 		return fetchErr != nil || current.RuntimeStatus != api.RUNTIME_STATUS_RUNNING
-	}, 5*time.Second, 250*time.Millisecond, "the rewound orchestration left RUNNING; DTS may have fixed the defect")
+	}, 5*time.Second, 250*time.Millisecond, "the rewound orchestration left RUNNING, or a metadata fetch failed")
+	require.Empty(t, s.executionIDs("Target"), "Target was delivered")
 	require.Zero(t, s.callCount("Target"))
 }
