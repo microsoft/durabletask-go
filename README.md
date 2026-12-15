@@ -492,6 +492,8 @@ histories require a new orchestration instead. See the [rewind sample](./samples
 
 To read a long history, use `StreamOrchestrationHistory`. This method reads the history one part at a time. If you buffer the history instead, the SDK applies a validated event cap.
 
+`GetOrchestrationHistory` also checks the execution ID in the history's `ExecutionStarted` events. When they do not identify the requested execution, the error wraps `api.ErrHistoryExecutionMismatch`; use `errors.Is` to detect it. A successful pinned read therefore returns only the requested execution's history. Whether the history of an earlier execution, for example one replaced by ContinueAsNew, can still be read depends on the backend.
+
 ## Durable entities
 
 A durable entity is an addressable object that holds state. An entity does its operations one at a time.
@@ -818,6 +820,25 @@ The in-memory service has these limits:
   signals or signals sent after the state grew, are rejected: calls fail, and
   signals are dropped with a warning logged through `durabletasktest.WithLogger`
   and, for a host created with `durabletasktest.New`, the test log.
+
+### Production backend parity
+
+This guidance is for users and for the people and agents who write or review changes to the in-memory service (`internal/inmemory`) or `durabletasktest`.
+
+The in-memory service aims to match the observable behavior of DTS as closely as possible, including surprising behavior and known quirks. Before you implement or review a behavior change, check how DTS behaves. Don't make in-memory tests pass by assuming guarantees that DTS doesn't provide.
+
+Describe DTS behavior only as measured on the emulator or as documented. Don't cite service internals in docs, code comments, issues, or pull requests.
+
+DTS behavior that is surprising enough to change as a fix also gets an emulator test in `tests/durabletaskscheduler`. By convention, these tests go in per-area files named `dts_parity_<area>_test.go`. Each test comment links the issue and the matching in-memory test. There are two kinds:
+
+- **Behavior that the in-memory service copies.** The test asserts the current DTS behavior. If it fails after an emulator upgrade, update the in-memory service to match, not only the test.
+- **DTS defects that the in-memory service deliberately doesn't copy.** The test asserts the defect, with a bounded wait. If it fails, DTS fixed the defect: remove the test and its entry from the divergence list below.
+
+The emulator image is pinned by digest in two places: the service container in `.github/workflows/pr-validation.yml` and the `docker run` step in `.github/workflows/samples-e2e.yml`. Dependabot doesn't update either pin. Update both manually. A parity test that fails after a pin update is the expected signal, not flakiness.
+
+Known intentional divergences from DTS are listed below. Each entry links its issue and the emulator test that asserts the DTS behavior.
+
+- None yet.
 
 ## Development
 

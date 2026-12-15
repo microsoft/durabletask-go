@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"encoding/hex"
 	"time"
 
 	"github.com/google/uuid"
@@ -9,6 +10,13 @@ import (
 
 	"github.com/microsoft/durabletask-go/internal/protos"
 )
+
+// NewExecutionID returns a random execution ID formatted as 32 lowercase
+// hexadecimal characters, matching the format DTS assigns.
+func NewExecutionID() string {
+	id := uuid.New()
+	return hex.EncodeToString(id[:])
+}
 
 func NewExecutionStartedEvent(
 	name string,
@@ -19,10 +27,6 @@ func NewExecutionStartedEvent(
 	scheduledStartTimeStamp *timestamppb.Timestamp,
 	version ...*wrapperspb.StringValue,
 ) *protos.HistoryEvent {
-	u, err := uuid.NewV7()
-	if err != nil {
-		u = uuid.New()
-	}
 	event := &protos.HistoryEvent{
 		EventId:   -1,
 		Timestamp: timestamppb.New(time.Now()),
@@ -33,7 +37,7 @@ func NewExecutionStartedEvent(
 				Input:          input,
 				OrchestrationInstance: &protos.OrchestrationInstance{
 					InstanceId:  instanceId,
-					ExecutionId: wrapperspb.String(u.String()),
+					ExecutionId: wrapperspb.String(NewExecutionID()),
 				},
 				ParentTraceContext:      parentTraceContext,
 				ScheduledStartTimestamp: scheduledStartTimeStamp,
