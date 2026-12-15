@@ -5,8 +5,8 @@
 // worker can run against it, including durable entities and rewind. Timers fire
 // in real time.
 //
-// The service simulates production backends as closely as possible, including
-// their surprising behavior. Before you change or review its behavior, read
+// The service aims to match DTS behavior as closely as possible, including
+// its surprising behavior. Before you change or review its behavior, read
 // "Production backend parity" in the repository README.md.
 package inmemory
 
