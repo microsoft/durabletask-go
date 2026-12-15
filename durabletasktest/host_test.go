@@ -477,6 +477,61 @@ func TestContinueAsNew(t *testing.T) {
 	assert.Equal(t, metadata.ExecutionID, history.ExecutionID)
 }
 
+// TestHistoryReadsMatchDTS pins the DTS history-read behavior covered by
+// tests/durabletaskscheduler TestDTSParityHistoryReads (issue #222): the
+// service streams the current execution's history whatever execution a read
+// names, and an unknown instance has an empty history.
+func TestHistoryReadsMatchDTS(t *testing.T) {
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddOrchestratorN("Waiter", func(ctx *task.OrchestrationContext) (any, error) {
+		var n int
+		if err := ctx.GetInput(&n); err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			if err := ctx.WaitForSingleEvent("next", -1).Await(nil); err != nil {
+				return nil, err
+			}
+			ctx.ContinueAsNew(n + 1)
+			return nil, nil
+		}
+		return n, nil
+	}))
+	host := durabletasktest.New(t, r)
+	ctx := testContext(t)
+	c := host.Client()
+
+	id, err := c.ScheduleNewOrchestration(ctx, "Waiter", api.WithInput(0))
+	require.NoError(t, err)
+	first, err := c.WaitForOrchestrationStart(ctx, id)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.ExecutionID)
+	require.NoError(t, c.RaiseEvent(ctx, id, "next"))
+	second, err := c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.NotEqual(t, first.ExecutionID, second.ExecutionID)
+
+	// The service returns the second execution's history, which the SDK's
+	// identity check rejects.
+	_, err = c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: first.ExecutionID})
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+	assert.NotErrorIs(t, err, api.ErrInstanceNotFound)
+
+	_, err = c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: "made-up"})
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+	current, err := c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{})
+	require.NoError(t, err)
+	assert.Equal(t, second.ExecutionID, current.ExecutionID)
+
+	missing, err := c.GetOrchestrationHistory(ctx, "missing", api.HistoryQuery{})
+	require.NoError(t, err)
+	assert.Empty(t, missing.Events)
+	assert.Empty(t, missing.ExecutionID)
+	_, err = c.GetOrchestrationHistory(ctx, "missing", api.HistoryQuery{ExecutionID: first.ExecutionID})
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+	assert.NotErrorIs(t, err, api.ErrInstanceNotFound)
+}
+
 func TestExecutionIDFormat(t *testing.T) {
 	var repaired atomic.Bool
 	r := task.NewTaskRegistry()
