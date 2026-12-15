@@ -210,7 +210,7 @@ func TestTaskHubGrpcClientHistoryExecutionIdentity(t *testing.T) {
 			result, err := client.GetOrchestrationHistory(
 				context.Background(), "instance", api.HistoryQuery{ExecutionID: test.requested})
 			if test.wantError {
-				require.ErrorContains(t, err, "execution")
+				require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 				require.Nil(t, result)
 			} else {
 				require.NoError(t, err)
