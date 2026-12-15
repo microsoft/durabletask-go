@@ -2,6 +2,16 @@
 
 Rules for working in this repository. Each comes from a recurring review finding.
 
+## Changelog
+
+- Update [`CHANGELOG.md`](../CHANGELOG.md) under `Unreleased` in the same PR as any notable change to public APIs, behavior, or
+  compatibility. Skip changes that don't affect SDK users, such as internal refactors, tests, and CI-only changes.
+- Write one short, present-tense bullet per user-visible change. Lead with the outcome and link to docs for details.
+  Call out breaking changes and what users must do before upgrading.
+- Use the Keep a Changelog categories in this order: Added, Changed, Deprecated, Removed, Fixed, Security. Omit empty ones.
+- When cutting a release, move shipped entries to a dated section using the exact tag and update the comparison links.
+  Preserve older release entries.
+
 ## In-memory backend
 
 - Before you change or review `internal/inmemory` or `durabletasktest`, read [Production backend parity](../README.md#production-backend-parity). The in-memory service aims to match DTS behavior, including quirks.
