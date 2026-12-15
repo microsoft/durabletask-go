@@ -838,7 +838,7 @@ The emulator image is pinned by digest in two places: the service container in `
 
 Known intentional divergences from DTS are listed below. Each entry links its issue and the emulator test that asserts the DTS behavior.
 
-- None yet.
+- Rewinding a failed orchestration whose queued activity was canceled when it failed leaves it `RUNNING` on the DTS emulator, because the canceled activity isn't scheduled again. The in-memory service queues the activity again, so the rewind can complete. See [#223](https://github.com/microsoft/durabletask-go/issues/223) and `TestDTSDivergenceRewindAfterCanceledQueuedActivityStaysRunning` in [`tests/durabletaskscheduler/dts_parity_activity_queue_test.go`](tests/durabletaskscheduler/dts_parity_activity_queue_test.go).
 
 ## Development
 
