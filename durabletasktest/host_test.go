@@ -512,16 +512,13 @@ func TestHistoryReadsMatchDTS(t *testing.T) {
 	require.NotEqual(t, first.ExecutionID, second.ExecutionID)
 
 	// The service returns the second execution's history, which the SDK's
-	// identity check rejects. This becomes api.ErrHistoryExecutionMismatch
-	// once #217 adds the sentinel.
+	// identity check rejects.
 	_, err = c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: first.ExecutionID})
-	require.EqualError(t, err, fmt.Sprintf("history execution ID %q does not match requested execution %q",
-		second.ExecutionID, first.ExecutionID))
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 	assert.NotErrorIs(t, err, api.ErrInstanceNotFound)
 
 	_, err = c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: "made-up"})
-	require.EqualError(t, err, fmt.Sprintf("history execution ID %q does not match requested execution %q",
-		second.ExecutionID, "made-up"))
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 	current, err := c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{})
 	require.NoError(t, err)
 	assert.Equal(t, second.ExecutionID, current.ExecutionID)
@@ -531,9 +528,74 @@ func TestHistoryReadsMatchDTS(t *testing.T) {
 	assert.Empty(t, missing.Events)
 	assert.Empty(t, missing.ExecutionID)
 	_, err = c.GetOrchestrationHistory(ctx, "missing", api.HistoryQuery{ExecutionID: first.ExecutionID})
-	require.EqualError(t, err, fmt.Sprintf(
-		"history is missing an ExecutionStarted event for requested execution %q", first.ExecutionID))
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 	assert.NotErrorIs(t, err, api.ErrInstanceNotFound)
+}
+
+func TestExecutionIDFormat(t *testing.T) {
+	var repaired atomic.Bool
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddActivityN("Flaky", func(task.ActivityContext) (any, error) {
+		if !repaired.Load() {
+			return nil, errors.New("dependency unavailable")
+		}
+		return nil, nil
+	}))
+	require.NoError(t, r.AddOrchestratorN("Counter", func(ctx *task.OrchestrationContext) (any, error) {
+		var n int
+		if err := ctx.GetInput(&n); err != nil {
+			return nil, err
+		}
+		if n < 2 {
+			ctx.ContinueAsNew(n + 1)
+			return nil, nil
+		}
+		return n, ctx.CallActivity("Flaky").Await(nil)
+	}))
+	host := durabletasktest.New(t, r)
+	ctx := testContext(t)
+	c := host.Client()
+	seen := make(map[string]string)
+	assertFormat := func(stage, executionID string) {
+		t.Helper()
+		// DTS assigns random UUIDs formatted as 32 lowercase hex characters.
+		assert.Regexp(t, `^[0-9a-f]{32}$`, executionID, stage)
+		if previous, ok := seen[executionID]; ok {
+			assert.Failf(t, "execution ID reused", "%s reused the execution ID from %s", stage, previous)
+		}
+		seen[executionID] = stage
+	}
+
+	id, err := c.ScheduleNewOrchestration(ctx, "Counter", api.WithInput(2))
+	require.NoError(t, err)
+	started, err := c.WaitForOrchestrationStart(ctx, id)
+	require.NoError(t, err)
+	assertFormat("start", started.ExecutionID)
+	failed, err := c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, failed.RuntimeStatus)
+
+	continued := run(t, host, "Counter", api.WithInput(0))
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, continued.RuntimeStatus)
+	assertFormat("ContinueAsNew", continued.ExecutionID)
+	history, err := c.GetOrchestrationHistory(ctx, continued.InstanceID, api.HistoryQuery{})
+	require.NoError(t, err)
+	assert.Equal(t, continued.ExecutionID, history.ExecutionID)
+
+	restartedID, err := c.RestartInstance(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, id, restartedID)
+	restarted, err := c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, restarted.RuntimeStatus)
+	assertFormat("restart", restarted.ExecutionID)
+
+	repaired.Store(true)
+	require.NoError(t, c.RewindInstance(ctx, id, api.WithRewindReason("repaired")))
+	rewound, err := c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, rewound.RuntimeStatus)
+	assertFormat("rewind", rewound.ExecutionID)
 }
 
 func TestTerminateSuspendAndResume(t *testing.T) {

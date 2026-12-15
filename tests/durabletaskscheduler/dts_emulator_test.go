@@ -449,6 +449,53 @@ func uniqueInstanceID(prefix string) api.InstanceID {
 	return api.InstanceID(prefix + "-" + uuid.NewString())
 }
 
+func TestDTSEmulatorPinnedHistoryOfContinuedExecution(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddOrchestratorN("DTSPinnedContinuedExecution", func(ctx *task.OrchestrationContext) (any, error) {
+		var generation int
+		if err := ctx.GetInput(&generation); err != nil {
+			return nil, err
+		}
+		if generation > 0 {
+			return generation, nil
+		}
+		if err := ctx.WaitForSingleEvent("advance", -1).Await(nil); err != nil {
+			return nil, err
+		}
+		ctx.ContinueAsNew(generation + 1)
+		return nil, nil
+	}))
+	managementClient, _, _ := startEmulatorClientAndWorker(t, registry)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	instanceID, err := managementClient.ScheduleNewOrchestration(
+		ctx,
+		"DTSPinnedContinuedExecution",
+		api.WithInstanceID(uniqueInstanceID("go-pinned-continued")),
+		api.WithInput(0),
+	)
+	require.NoError(t, err)
+	started, err := managementClient.WaitForOrchestrationStart(ctx, instanceID)
+	require.NoError(t, err)
+	require.NotEmpty(t, started.ExecutionID)
+	require.NoError(t, managementClient.RaiseEvent(ctx, instanceID, "advance"))
+	completed, err := managementClient.WaitForOrchestrationCompletion(ctx, instanceID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, completed.RuntimeStatus)
+	require.NotEqual(t, started.ExecutionID, completed.ExecutionID)
+
+	// DTS doesn't return the history of an execution that ContinueAsNew
+	// replaced. A read pinned to that execution must fail with a mismatch
+	// rather than return the history of the execution that replaced it.
+	history, err := managementClient.GetOrchestrationHistory(ctx, instanceID, api.HistoryQuery{ExecutionID: started.ExecutionID})
+	require.Nil(t, history)
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+
+	history, err = managementClient.GetOrchestrationHistory(ctx, instanceID, api.HistoryQuery{ExecutionID: completed.ExecutionID})
+	require.NoError(t, err)
+	require.Equal(t, completed.ExecutionID, history.ExecutionID)
+}
+
 func TestDTSEmulatorScheduledFilteredLargePayloadWorker(t *testing.T) {
 	store := payload.NewMemoryStore()
 	options := emulatorOptions(t)

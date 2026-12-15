@@ -15,6 +15,13 @@ const (
 
 var ErrHistoryLimitExceeded = errors.New("orchestration history exceeds the configured event limit")
 
+// ErrHistoryExecutionMismatch is wrapped by errors that report a history whose
+// ExecutionStarted events do not identify the requested execution: an event
+// without an execution ID, events that name different executions, an event
+// that names an execution other than HistoryQuery.ExecutionID, or a pinned
+// history with no ExecutionStarted event. Use errors.Is to detect it.
+var ErrHistoryExecutionMismatch = errors.New("orchestration history does not match the requested execution")
+
 // HistoryEventType identifies the durable event represented by a [HistoryEvent].
 type HistoryEventType string
 
@@ -54,7 +61,10 @@ const (
 type HistoryQuery struct {
 	// ExecutionID selects a specific execution. Empty selects the service's
 	// current execution. GetOrchestrationHistory verifies a nonempty selection
-	// against ExecutionStarted events and rejects missing or conflicting IDs.
+	// against ExecutionStarted events and rejects missing or conflicting IDs
+	// with an error that wraps ErrHistoryExecutionMismatch, so a successful
+	// read returns only the requested execution's history. Whether the history
+	// of an earlier execution can still be read depends on the backend.
 	ExecutionID string
 	// MaxEvents bounds the buffered GetOrchestrationHistory result. It is
 	// validated but ignored by StreamOrchestrationHistory, which does not retain

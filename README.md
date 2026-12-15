@@ -492,6 +492,8 @@ histories require a new orchestration instead. See the [rewind sample](./samples
 
 To read a long history, use `StreamOrchestrationHistory`. This method reads the history one part at a time. If you buffer the history instead, the SDK applies a validated event cap.
 
+`GetOrchestrationHistory` also checks the execution ID in the history's `ExecutionStarted` events. When they do not identify the requested execution, the error wraps `api.ErrHistoryExecutionMismatch`; use `errors.Is` to detect it. A successful pinned read therefore returns only the requested execution's history. Whether the history of an earlier execution, for example one replaced by ContinueAsNew, can still be read depends on the backend.
+
 ## Durable entities
 
 A durable entity is an addressable object that holds state. An entity does its operations one at a time.

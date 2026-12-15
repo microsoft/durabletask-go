@@ -3,7 +3,6 @@ package durabletaskscheduler_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -116,8 +115,7 @@ func TestDTSParityHistoryReads(t *testing.T) {
 		assert.Len(t, replaced, len(current))
 
 		_, err := client.GetOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: first.ExecutionID})
-		require.EqualError(t, err, fmt.Sprintf("history execution ID %q does not match requested execution %q",
-			second.ExecutionID, first.ExecutionID))
+		require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 	})
 
 	t.Run("nonexistent instance", func(t *testing.T) {
