@@ -516,6 +516,55 @@ func TestFailedSignalBatchNotifiesWorkItemStreams(t *testing.T) {
 	}
 }
 
+func TestFailedEntityBatchReportsDroppedSignals(t *testing.T) {
+	var reported []string
+	s := NewServer(WithDroppedSignalReporter(func(message string) { reported = append(reported, message) }))
+	defer s.Close()
+	s.mu.Lock()
+	signal := signalEvent("add")
+	s.deliverEntityLocked("@counter@a", signal)
+	item := s.nextEntityWorkItemLocked(nil, 1)
+	require.NotNil(t, item)
+	s.mu.Unlock()
+
+	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
+		CompletionToken: item.GetCompletionToken(),
+		FailureDetails:  failureDetails("failure", "boom"),
+	})
+	require.NoError(t, err)
+	require.Len(t, reported, 1, "a signal dropped by a failed batch is reported")
+	assert.Contains(t, reported[0], "dropped entity signal "+signal.GetEntityOperationSignaled().GetRequestId())
+	assert.Contains(t, reported[0], `operation "add" on entity "@counter@a": boom`)
+}
+
+func TestEntityStartOfRunningOrchestrationIsLogged(t *testing.T) {
+	var logs bytes.Buffer
+	s := NewServer(WithLogger(api.NewSlogLogger(slog.New(slog.NewTextHandler(&logs, nil)))))
+	defer s.Close()
+	s.mu.Lock()
+	existing := s.newInstanceLocked("existing", "orchestrator", nil, nil, nil, nil, nil, nil)
+	s.deliverEntityLocked("@counter@a", signalEvent("start"))
+	item := s.nextEntityWorkItemLocked(nil, 1)
+	require.NotNil(t, item)
+	s.mu.Unlock()
+
+	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
+		CompletionToken: item.GetCompletionToken(),
+		Results:         []*protos.OperationResult{{ResultType: &protos.OperationResult_Success{Success: &protos.OperationResultSuccess{}}}},
+		Actions: []*protos.OperationAction{{OperationActionType: &protos.OperationAction_StartNewOrchestration{
+			StartNewOrchestration: &protos.StartNewOrchestrationAction{InstanceId: "existing", Name: "other"},
+		}}},
+	})
+	require.NoError(t, err)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Same(t, existing, s.instances["existing"], "the running instance isn't replaced")
+	log := logs.String()
+	assert.Contains(t, log, "level=WARN")
+	assert.Contains(t, log, `skipped orchestration \"other\" started by entity \"@counter@a\": instance \"existing\" is already`)
+}
+
 func TestQueryEntitiesResumesAfterLastReturnedEntity(t *testing.T) {
 	s := NewServer()
 	defer s.Close()
