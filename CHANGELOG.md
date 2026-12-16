@@ -108,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Failure details now replace invalid UTF-8 in error types, messages, stack traces, and property keys and values with U+FFFD. Previously an error such as `errors.New("bad body \xff")` produced a completion that gRPC could not encode, so the work item was abandoned and redelivered indefinitely.
+- Azure Blob payload and history export stores now remove SAS query parameters from errors, Azure SDK retry logs, and persisted failures. Signed error responses retain the storage error code, request IDs, and retry headers but omit the response body.
 - DTS workers now reconnect when abandonment cannot be confirmed, so a healthy intake stream cannot hold the delivery indefinitely. Other gRPC backends retain their existing behavior by default.
 - Graceful worker shutdown and run-context cancellation now preserve the intake stream until accepted work and acknowledgements drain, instead of releasing their server leases early. New dispatch is rejected after intake stop; deadline cancellation and genuine lease-loss handling remain unchanged.
 - Forced coroutine unloading no longer leaks durable actions or custom status from application defers: durable operations panic with `ErrTaskBlocked` before changing state. Normal-return defers remain awaitable across replay, and orchestration loggers suppress forced-unload output.
