@@ -3,11 +3,13 @@ package exporthistory
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
+	"github.com/microsoft/durabletask-go/internal/bloberrors"
 )
 
 // ExportObject is one serialized orchestration history ready to be persisted.
@@ -138,12 +141,20 @@ func NewAzureBlobHistoryStore(options AzureBlobHistoryStoreOptions) (*AzureBlobH
 		return nil, &ValidationError{Message: "connection string and token credential cannot be combined"}
 	}
 
-	clientOptions := &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{
-		MaxRetries:    8,
-		RetryDelay:    250 * time.Millisecond,
-		MaxRetryDelay: 10 * time.Second,
-		TryTimeout:    2 * time.Minute,
-	}}}
+	// Match azcore's private default client, including HTTP/2 health checks.
+	transport := bloberrors.NewHTTPTransport()
+	transport.MaxIdleConnsPerHost = 10
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, Renegotiation: tls.RenegotiateFreelyAsClient}
+	clientOptions := &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{
+		Transport: bloberrors.Transport{Base: &http.Client{Transport: transport}},
+		Retry: policy.RetryOptions{
+			MaxRetries:    8,
+			RetryDelay:    250 * time.Millisecond,
+			MaxRetryDelay: 10 * time.Second,
+			TryTimeout:    2 * time.Minute,
+		},
+	}}
 	var (
 		client *azblob.Client
 		err    error
@@ -158,7 +169,7 @@ func NewAzureBlobHistoryStore(options AzureBlobHistoryStoreOptions) (*AzureBlobH
 		client, err = azblob.NewClient(options.AccountURL, options.Credential, clientOptions)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("create Azure Blob client: %w", err)
+		return nil, fmt.Errorf("create Azure Blob client: %w", bloberrors.Sanitize(err))
 	}
 	serviceURL, err := url.Parse(client.URL())
 	if err != nil {
@@ -227,7 +238,7 @@ func (s *AzureBlobHistoryStore) Write(ctx context.Context, object ExportObject) 
 		if bloberror.HasCode(err, bloberror.ContainerNotFound) {
 			s.forgetContainer(object.Container, init)
 		}
-		return fmt.Errorf("upload export blob %q: %w", object.Name, err)
+		return fmt.Errorf("upload export blob %q: %w", object.Name, bloberrors.Sanitize(err))
 	}
 	return nil
 }
@@ -306,7 +317,7 @@ func (s *AzureBlobHistoryStore) createContainerWithRetry(ctx context.Context, co
 			}
 			backoff = min(backoff*2, containerBeingDeletedMaxBackoff)
 		default:
-			return fmt.Errorf("create export container %q: %w", container, err)
+			return fmt.Errorf("create export container %q: %w", container, bloberrors.Sanitize(err))
 		}
 	}
 }
