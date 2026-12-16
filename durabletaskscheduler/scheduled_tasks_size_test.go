@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/helpers"
 	"github.com/microsoft/durabletask-go/internal/largepayload"
 	"github.com/microsoft/durabletask-go/internal/protos"
+	"github.com/microsoft/durabletask-go/internal/tagcodec"
 	"github.com/microsoft/durabletask-go/payload"
 	"github.com/microsoft/durabletask-go/task"
 	"github.com/stretchr/testify/require"
@@ -369,4 +371,126 @@ func TestScheduleCreateBudgetsCompletionToken(t *testing.T) {
 	created, err = executor.ExecuteEntity(capped, scheduleCreateRequest(t, options))
 	require.NoError(t, err)
 	require.NotNil(t, created.Results[0].GetSuccess())
+}
+
+type inclusiveMemoryStore struct{ *payload.MemoryStore }
+
+func (inclusiveMemoryStore) UsesInclusiveLargePayloadThreshold() bool { return true }
+
+func limitedPolicy(store api.LargePayloadStore, resolver api.LargePayloadResolver, bytes int) (context.Context, *api.LargePayloadOptions) {
+	options := &api.LargePayloadOptions{Store: store, Resolver: resolver, ThresholdBytes: bytes}
+	return largepayload.WithCompletionPolicy(context.Background(), largepayload.CompletionPolicy{
+		LargePayloads: options,
+		MaxBytes:      bytes,
+	}), options
+}
+
+// The direct start input reaches the target unchanged, so the check must use
+// its exact size against the threshold, not the state's timestamp slack.
+func TestScheduleCreateUsesExactSizeForDirectStartInput(t *testing.T) {
+	const limit = 64 * 1024
+	executor := newScheduleSizeExecutor(t)
+	memory := payload.NewMemoryStore()
+	inclusive := inclusiveMemoryStore{memory}
+	for _, tc := range []struct {
+		name      string
+		store     api.LargePayloadStore
+		inputSize int
+		accepted  bool
+	}{
+		{name: "just above threshold", store: memory, inputSize: limit + 1, accepted: true},
+		{name: "at threshold", store: memory, inputSize: limit, accepted: false},
+		{name: "at threshold with inclusive store", store: inclusive, inputSize: limit, accepted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, options := limitedPolicy(tc.store, memory, limit)
+			request := ScheduleCreationOptions{
+				ScheduleID:             "edge",
+				OrchestrationName:      "Backup",
+				OrchestrationInput:     strings.Repeat("a", tc.inputSize),
+				Interval:               time.Hour,
+				StartImmediatelyIfLate: true,
+			}
+			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, request))
+			require.NoError(t, err)
+			if !tc.accepted {
+				requireScheduleValidationFailure(t, created, "message limit")
+				return
+			}
+			require.NotNil(t, created.Results[0].GetSuccess())
+			ran := runScheduleBatch(t, ctx, executor, "edge", created.EntityState)
+			require.NoError(t, largepayload.TransformEntityBatchResult(ctx, options, ran))
+			require.LessOrEqual(t, proto.Size(ran), limit)
+		})
+	}
+}
+
+// Externalization moves only the input out of the wrapper's response; tags
+// and context fields stay inline, so the target launch must also fit.
+func TestScheduleCreateChecksWrapperLaunchResponse(t *testing.T) {
+	const limit = 64 * 1024
+	registry := task.NewTaskRegistry()
+	require.NoError(t, RegisterScheduledTasks(registry))
+	executor := task.NewTaskExecutor(registry).(entityExecutor)
+	memory := payload.NewMemoryStore()
+	ctx, options := limitedPolicy(memory, memory, limit)
+	// A JSON string with escaped quotes, which grows each time it is re-encoded.
+	jsonInput := func(size int) string {
+		return `"` + strings.Repeat(`\"`, 3072) + strings.Repeat("a", size-2-2*3072) + `"`
+	}
+	tag := strings.Repeat("t", 800)
+
+	for _, tc := range []struct {
+		name     string
+		input    string
+		accepted bool
+	}{
+		{name: "launch over the limit", input: jsonInput(64850), accepted: false},
+		{name: "launch within the limit", input: jsonInput(63000), accepted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := ScheduleCreationOptions{
+				ScheduleID:             "wrapped",
+				OrchestrationName:      "Backup",
+				OrchestrationInput:     tc.input,
+				Interval:               time.Hour,
+				StartImmediatelyIfLate: true,
+				Tags:                   map[string]string{"team": tag},
+				ContextFields:          api.ContextFields{"tenant": "north"},
+			}
+			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, request))
+			require.NoError(t, err)
+			state := created.EntityState
+			if tc.accepted {
+				require.NotNil(t, created.Results[0].GetSuccess())
+			} else {
+				requireScheduleValidationFailure(t, created, "orchestrator response")
+				state = storedScheduleState(t, request)
+			}
+
+			// Run the schedule, then the wrapper through to the child launch.
+			ran := runScheduleBatch(t, ctx, executor, "wrapped", state)
+			started := ran.Actions[0].GetStartNewOrchestration()
+			require.Equal(t, ExecuteScheduledTaskOrchestratorName, started.Name)
+			// The worker hydrates the wrapper's input before running it.
+			wrapperInput := started.Input
+			require.NoError(t, largepayload.TransformEntityBatchResult(ctx, options, ran))
+			require.LessOrEqual(t, proto.Size(ran), limit, "the entity result fits either way")
+			response := executeScheduleOperationTurn(t, registry, nil, []*protos.HistoryEvent{
+				helpers.NewOrchestratorStartedEvent(),
+				helpers.NewExecutionStartedEvent(started.Name, "op", wrapperInput, nil, nil, nil),
+			})
+			require.Len(t, response.Actions, 1)
+			launch := response.Actions[0].GetCreateSubOrchestration()
+			require.Equal(t, "Backup", launch.Name)
+			require.Equal(t, tag, tagcodec.DecodeUserTagsOrPlain(launch.Tags)["team"])
+			response.CompletionToken = strings.Repeat("x", projectedCompletionTokenBytes)
+			require.NoError(t, largepayload.TransformOrchestratorResponse(ctx, options, response))
+			if tc.accepted {
+				require.LessOrEqual(t, proto.Size(response), limit)
+			} else {
+				require.Greater(t, proto.Size(response), limit)
+			}
+		})
+	}
 }

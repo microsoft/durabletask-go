@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/microsoft/durabletask-go/api"
 	durabletaskclient "github.com/microsoft/durabletask-go/client"
+	"github.com/microsoft/durabletask-go/internal/contextprop"
 	"github.com/microsoft/durabletask-go/internal/helpers"
 	"github.com/microsoft/durabletask-go/internal/largepayload"
 	"github.com/microsoft/durabletask-go/internal/protos"
@@ -1058,7 +1059,76 @@ func validateScheduleRunSize(
 			size, limit,
 		)}
 	}
+	return validateScheduleLaunchSize(state.ScheduleConfiguration, defaultVersion, policy.LargePayloads, limit)
+}
+
+// scheduleLaunchHeadroomBytes covers the trace context the worker may attach
+// to the wrapper's response.
+const scheduleLaunchHeadroomBytes = 256
+
+// validateScheduleLaunchSize checks the response with which the internal launch
+// orchestrator starts the target, for schedules that use it. Externalization can
+// move only that response's input; the encoded tags and context fields stay
+// inline, so a schedule can fit each run's entity result and still never start
+// its target.
+func validateScheduleLaunchSize(
+	config *scheduleConfiguration,
+	defaultVersion string,
+	options *api.LargePayloadOptions,
+	limit int,
+) error {
+	response, err := scheduleLaunchResponse(config, defaultVersion)
+	if err != nil || response == nil {
+		return err
+	}
+	action := response.Actions[0].GetCreateSubOrchestration()
+	if action.Input, err = largepayload.ProjectPayload(options, action.Input); err != nil {
+		if errors.Is(err, api.ErrLargePayloadTooLarge) || errors.Is(err, api.ErrLargePayloadReference) {
+			return &ScheduleValidationError{Message: fmt.Sprintf(
+				"each run of this schedule would fail to externalize the target's input: %v", err,
+			)}
+		}
+		return err
+	}
+	if size := proto.Size(response) + scheduleLaunchHeadroomBytes; size > limit {
+		return &ScheduleValidationError{Message: fmt.Sprintf(
+			"starting the target of this schedule would produce a %d-byte orchestrator response, which exceeds the "+
+				"%d-byte message limit; tags and context fields are always sent inline, so reduce them or the input",
+			size, limit,
+		)}
+	}
 	return nil
+}
+
+// scheduleLaunchResponse builds the response with which
+// executeScheduledTaskOrchestrator starts the target, before externalization,
+// or returns nil when the schedule starts its target directly.
+func scheduleLaunchResponse(config *scheduleConfiguration, defaultVersion string) (*protos.OrchestratorResponse, error) {
+	if len(config.Tags) == 0 && len(config.ContextFields) == 0 && config.RetryPolicy == nil {
+		return nil, nil
+	}
+	// Entity-generated instance IDs are hex-encoded UUIDs.
+	wrapperID := strings.Repeat("0", 32)
+	instanceID := scheduledOrchestrationInstanceID(config.ScheduleID, config.OrchestrationInstanceID, worstCaseRunTime)
+	if config.RetryPolicy != nil {
+		instanceID = wrapperID + ":0000"
+	}
+	var input, version *wrapperspb.StringValue
+	if config.OrchestrationInput != "" {
+		input = wrapperspb.String(config.OrchestrationInput)
+	}
+	if v := config.OrchestrationVersion; v != "" {
+		version = wrapperspb.String(v)
+	} else if defaultVersion != "" {
+		version = wrapperspb.String(defaultVersion)
+	}
+	action := helpers.NewCreateSubOrchestrationAction(0, config.OrchestrationName, instanceID, input, version)
+	action.GetCreateSubOrchestration().Tags = contextprop.Encode(config.ContextFields, config.Tags)
+	return &protos.OrchestratorResponse{
+		InstanceId:      wrapperID,
+		CompletionToken: strings.Repeat("x", projectedCompletionTokenBytes),
+		Actions:         []*protos.OrchestratorAction{action},
+	}, nil
 }
 
 // scheduleRunResult builds the entity batch result that runSchedule produces

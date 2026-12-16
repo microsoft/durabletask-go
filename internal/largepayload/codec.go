@@ -327,28 +327,53 @@ func TransformEntityBatchResult(
 const ProjectedReferenceBytes = 2048
 
 // ProjectEntityBatchResult conservatively applies TransformEntityBatchResult's
-// rules to a worst-case result without storing anything. Each payload in result
-// may be up to slackBytes longer than the real one. A payload counts as
-// externalized, and is replaced with a ProjectedReferenceBytes placeholder,
-// only when it would exceed the threshold even slackBytes shorter. Otherwise it
-// stays inline. A payload over the maximum, or an invalid reference, fails as
-// externalization would.
+// rules to a worst-case result without storing anything. The entity state may
+// be up to stateSlackBytes longer than the real one, so it counts as
+// externalized only when it would exceed the threshold even stateSlackBytes
+// shorter. Other payloads are exact. An externalized payload is replaced with a
+// ProjectedReferenceBytes placeholder. A payload over the maximum, or an
+// invalid reference, fails as externalization would.
 func ProjectEntityBatchResult(
 	options *api.LargePayloadOptions,
 	result *protos.EntityBatchResult,
-	slackBytes int,
+	stateSlackBytes int,
 ) error {
 	if result == nil {
 		return nil
 	}
-	project := func(_ context.Context, options *api.LargePayloadOptions, value *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
-		return projectExternalized(options, value, slackBytes)
+	var err error
+	if result.EntityState, err = projectExternalized(options, result.EntityState, stateSlackBytes); err != nil {
+		return err
 	}
-	plan := newTransformPlan(options, project)
-	planEntityBatchResult(plan, result)
-	return plan.run(context.Background())
+	for _, operationResult := range result.Results {
+		if success := operationResult.GetSuccess(); success != nil {
+			if success.Result, err = ProjectPayload(options, success.Result); err != nil {
+				return err
+			}
+		}
+	}
+	for _, action := range result.Actions {
+		switch {
+		case action.GetSendSignal() != nil:
+			signal := action.GetSendSignal()
+			if signal.Input, err = ProjectPayload(options, signal.Input); err != nil {
+				return err
+			}
+		case action.GetStartNewOrchestration() != nil:
+			start := action.GetStartNewOrchestration()
+			if start.Input, err = ProjectPayload(options, start.Input); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
+// ProjectPayload applies Externalize's rules to one payload of exact size
+// without storing it. See ProjectEntityBatchResult.
+func ProjectPayload(options *api.LargePayloadOptions, value *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	return projectExternalized(options, value, 0)
+}
 func projectExternalized(
 	options *api.LargePayloadOptions,
 	value *wrapperspb.StringValue,

@@ -508,7 +508,9 @@ target with that input in the same message, so a run carries the input twice.
 the 4 MiB message limit, or when a payload would exceed the maximum size for
 large-payload externalization. The check applies the worker's large-payload
 threshold, so a payload below the threshold counts as inline. It assumes that
-a payload store's references are at most 2 KiB. It estimates a run that executes alone. A batch that combines a run with other operations on
+a payload store's references are at most 2 KiB. For schedules with tags,
+context fields or a retry policy, it also checks the response that starts the
+target, whose tags and context fields are always sent inline. It estimates a run that executes alone. A batch that combines a run with other operations on
 the same schedule carries more. Unlike the .NET and Python SDKs, which accept
 the schedule and fail every run, the Go worker rejects it up front.
 
