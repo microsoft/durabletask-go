@@ -120,6 +120,7 @@ type taskHubGrpcWorkerOptions struct {
 	workItemFilters                 *WorkItemFilters
 	workItemFiltersConfigured       bool
 	autoWorkItemFilters             bool
+	autoTaskRoutes                  *taskRoutes
 	largePayloads                   *api.LargePayloadOptions
 	converter                       api.DataConverter
 	tracer                          *dttrace.Tracer
@@ -833,6 +834,7 @@ func newTaskHubGrpcWorker(
 			options.unversionedOrchestrators,
 			options.unversionedActivities,
 		)
+		options.autoTaskRoutes = newTaskRoutes(snapshot)
 	}
 	return &TaskHubGrpcWorker{
 		clientFactory: factory,

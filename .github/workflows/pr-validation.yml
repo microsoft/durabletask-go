@@ -47,7 +47,8 @@ jobs:
       dts:
         image: mcr.microsoft.com/dts/dts-emulator:latest@sha256:e85c1dff91544917c64bba4c8084444106d62e842f190b5c1fa0f5ecfcf046a3
         env:
-          DTS_TASK_HUB_NAMES: default
+          # work-item filter tests run wildcard workers on their own hub.
+          DTS_TASK_HUB_NAMES: default,filters
         ports:
           - 8080:8080
           - 8082:8082
@@ -149,5 +150,6 @@ jobs:
         env:
           DTS_EMULATOR_ENDPOINT: "http://127.0.0.1:8080"
           DTS_TASK_HUB: "default"
+          DTS_FILTER_TASK_HUB: "filters"
           AZURITE_CONNECTION_STRING: ${{ vars.AZURITE_CONNECTION_STRING }}
         run: ${{ matrix.test-command }}

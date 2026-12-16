@@ -3,6 +3,7 @@ package durabletaskscheduler_test
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -56,10 +57,12 @@ func TestDTSParityEmptyWorkItemFilterKind(t *testing.T) {
 			s.stream.requireNone(s.isOrchestration, "the orchestration")
 			s.stream.close()
 			s.startWorker(durabletaskclient.WithWorkItemFilters(&durabletaskclient.WorkItemFilters{
-				Orchestrations:    []durabletaskclient.WorkItemFilter{{Name: s.orchestrator}},
-				RejectAllEntities: true,
+				Orchestrations: []durabletaskclient.WorkItemFilter{{Name: s.orchestrator}},
+				Activities:     []durabletaskclient.WorkItemFilter{{Name: s.activity}},
+				Entities:       []string{s.entityID.Name},
 			}))
 			s.requireOrchestrationCompleted()
+			s.requireEntityRan()
 		}},
 		{"activities omitted", func(n names) *protos.WorkItemFilters {
 			return &protos.WorkItemFilters{
@@ -75,14 +78,17 @@ func TestDTSParityEmptyWorkItemFilterKind(t *testing.T) {
 			s.stream.requireNone(s.isActivity, "the activity")
 			s.startWorker(durabletaskclient.WithWorkItemFilters(&durabletaskclient.WorkItemFilters{
 				Activities:              []durabletaskclient.WorkItemFilter{{Name: s.activity}},
+				Entities:                []string{s.entityID.Name},
 				RejectAllOrchestrations: true,
-				RejectAllEntities:       true,
 			}))
 			require.Eventually(s.t, func() bool { return s.activityCalls.Load() > 0 }, 30*time.Second, 50*time.Millisecond)
 			// The activity's result resumes the orchestration on this stream.
 			s.completeOrchestration(s.stream.require(s.isOrchestration, "the resumed orchestration"),
 				helpers.NewCompleteOrchestrationAction(1, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, nil, nil, nil))
 			s.requireOrchestrationCompleted()
+			// The stream may have taken the signal again; closing it releases it.
+			s.stream.close()
+			s.requireEntityRan()
 		}},
 		{"entities omitted", func(n names) *protos.WorkItemFilters {
 			return &protos.WorkItemFilters{
@@ -101,7 +107,7 @@ func TestDTSParityEmptyWorkItemFilterKind(t *testing.T) {
 				RejectAllOrchestrations: true,
 				RejectAllActivities:     true,
 			}))
-			require.Eventually(s.t, func() bool { return s.entityCalls.Load() > 0 }, 30*time.Second, 50*time.Millisecond)
+			s.requireEntityRan()
 			s.requireOrchestrationCompleted()
 		}},
 		{"all lists omitted", func(names) *protos.WorkItemFilters {
@@ -116,7 +122,7 @@ func TestDTSParityEmptyWorkItemFilterKind(t *testing.T) {
 			s.stream.close()
 			s.startWorker()
 			s.requireOrchestrationCompleted()
-			require.Eventually(s.t, func() bool { return s.entityCalls.Load() > 0 }, 30*time.Second, 50*time.Millisecond)
+			s.requireEntityRan()
 		}},
 	}
 	for _, tt := range tests {
@@ -128,7 +134,7 @@ func TestDTSParityEmptyWorkItemFilterKind(t *testing.T) {
 				activity:     prefix + "Activity",
 				entityID:     api.NewEntityID(helpers.ToLowerInvariant(prefix+"entity"), "key"),
 				id:           api.InstanceID(prefix + "instance"),
-				options:      emulatorOptions(t),
+				options:      filterHubOptions(t),
 			}
 			var connection atomic.Pointer[grpc.ClientConn]
 			s.options.UnaryInterceptors = append(s.options.UnaryInterceptors, func(
@@ -194,6 +200,14 @@ func (s *filterScenario) scheduleOrchestration() {
 	s.t.Helper()
 	_, err := s.client.ScheduleNewOrchestration(s.ctx, s.orchestrator, api.WithInstanceID(s.id))
 	require.NoError(s.t, err)
+	s.t.Cleanup(func() { cleanupTeardownInstance(s.t, s.client, s.id) })
+}
+
+// requireEntityRan waits until a worker has run the entity signal, so no
+// signal is left for a later test to receive.
+func (s *filterScenario) requireEntityRan() {
+	s.t.Helper()
+	require.Eventually(s.t, func() bool { return s.entityCalls.Load() > 0 }, 30*time.Second, 50*time.Millisecond)
 }
 
 func (s *filterScenario) signalEntity() {
@@ -248,6 +262,7 @@ func (s *filterScenario) requireOrchestrationCompleted() {
 	require.NoError(s.t, err)
 	require.Equal(s.t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
 }
+
 // filteredStream reads a raw GetWorkItems stream and reports any receive
 // error before the test closes it.
 type filteredStream struct {
@@ -343,7 +358,7 @@ func (s *filteredStream) requireNone(match func(*protos.WorkItem) bool, what str
 // worker sends no filters, so DTS offers it every orchestration (issue #219).
 func TestDTSMixedWorkersWithUnrestrictedKind(t *testing.T) {
 	prefix := "DTSMixedFilter_" + uuid.NewString()[:8] + "_"
-	options := emulatorOptions(t)
+	options := filterHubOptions(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -415,7 +430,7 @@ func TestDTSAutoWorkItemFiltersWithWildcardOrchestrator(t *testing.T) {
 	require.NoError(t, registry.AddActivityN(prefix+"Activity", func(task.ActivityContext) (any, error) {
 		return "done", nil
 	}))
-	client, _, _ := startEmulatorClientAndWorker(t, registry, durabletaskclient.WithAutoWorkItemFilters())
+	client, _ := startEmulatorWithOptions(t, filterHubOptions(t), registry, durabletaskclient.WithAutoWorkItemFilters())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -428,4 +443,121 @@ func TestDTSAutoWorkItemFiltersWithWildcardOrchestrator(t *testing.T) {
 	var result string
 	require.NoError(t, metadata.ReadOutput(&result))
 	require.Equal(t, "done", result)
+}
+
+// filterHubOptions returns options for a task hub used only by work-item
+// filter tests. Their workers and raw streams accept work by name or not at
+// all, so on a shared hub they could take other tests' work items. With
+// DTS_CONNECTION_STRING the configured hub is used; against the emulator the
+// hub named by DTS_FILTER_TASK_HUB must exist.
+func filterHubOptions(t *testing.T) *durabletaskscheduler.Options {
+	t.Helper()
+	options := emulatorOptions(t)
+	if os.Getenv("DTS_CONNECTION_STRING") != "" {
+		return options
+	}
+	hub := os.Getenv("DTS_FILTER_TASK_HUB")
+	if hub == "" {
+		t.Skip("set DTS_FILTER_TASK_HUB to an emulator task hub reserved for work-item filter tests")
+	}
+	options.TaskHubName = hub
+	return options
+}
+
+// TestDTSAutoWorkItemFiltersRouteUnregisteredVersions checks that a worker
+// with automatic filters and a wildcard registration leaves a version it
+// doesn't register to a worker that does. A versioned name doesn't fall back
+// to the wildcard, so the worker would otherwise fail the work item as not
+// found. See issue #219.
+func TestDTSAutoWorkItemFiltersRouteUnregisteredVersions(t *testing.T) {
+	for _, kind := range []string{"orchestration", "activity"} {
+		t.Run(kind, func(t *testing.T) {
+			prefix := "DTSVersionRoute_" + uuid.NewString()[:8] + "_"
+			options := filterHubOptions(t)
+			named := prefix + "Named"
+			wildcard := task.NewTaskRegistry()
+			compatible := task.NewTaskRegistry()
+			scheduled := named
+			if kind == "orchestration" {
+				noop := func(*task.OrchestrationContext) (any, error) { return "wildcard", nil }
+				require.NoError(t, wildcard.AddOrchestratorN("*", noop))
+				require.NoError(t, wildcard.AddOrchestratorNVersion(named, "1.0", noop))
+				require.NoError(t, compatible.AddOrchestratorNVersion(named, "2.0", func(*task.OrchestrationContext) (any, error) {
+					return "2.0", nil
+				}))
+			} else {
+				scheduled = prefix + "Caller"
+				require.NoError(t, wildcard.AddOrchestratorN(scheduled, func(ctx *task.OrchestrationContext) (any, error) {
+					var result string
+					err := ctx.CallActivity(named, task.WithActivityVersion("2.0")).Await(&result)
+					return result, err
+				}))
+				noop := func(task.ActivityContext) (any, error) { return "wildcard", nil }
+				require.NoError(t, wildcard.AddActivityN("*", noop))
+				require.NoError(t, wildcard.AddActivityNVersion(named, "1.0", noop))
+				require.NoError(t, compatible.AddActivityNVersion(named, "2.0", func(task.ActivityContext) (any, error) {
+					return "2.0", nil
+				}))
+			}
+			var offered atomic.Int32
+			recording := *options
+			recording.StreamInterceptors = append(slices.Clone(options.StreamInterceptors), func(
+				ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+				streamer grpc.Streamer, opts ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				stream, err := streamer(ctx, desc, cc, method, opts...)
+				if err != nil || method != protos.TaskHubSidecarService_GetWorkItems_FullMethodName {
+					return stream, err
+				}
+				return &versionOfferStream{ClientStream: stream, name: named, offered: &offered}, nil
+			})
+			client, _ := startEmulatorWithOptions(t, &recording, wildcard, durabletaskclient.WithAutoWorkItemFilters())
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			scheduleOptions := []api.NewOrchestrationOptions{}
+			if kind == "orchestration" {
+				scheduleOptions = append(scheduleOptions, api.WithVersion("2.0"))
+			}
+			id, err := client.ScheduleNewOrchestration(ctx, scheduled, scheduleOptions...)
+			require.NoError(t, err)
+			t.Cleanup(func() { cleanupTeardownInstance(t, client, id) })
+			require.Eventually(t, func() bool { return offered.Load() > 0 }, 30*time.Second, 50*time.Millisecond,
+				"the wildcard worker sends no filters, so it must be offered version 2.0")
+
+			startEmulatorWithOptions(t, options, compatible, durabletaskclient.WithAutoWorkItemFilters())
+			metadata, err := client.WaitForOrchestrationCompletion(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus, "%v", metadata.FailureDetails)
+			var result string
+			require.NoError(t, metadata.ReadOutput(&result))
+			require.Equal(t, "2.0", result)
+		})
+	}
+}
+
+// versionOfferStream counts work items for name at version 2.0.
+type versionOfferStream struct {
+	grpc.ClientStream
+	name    string
+	offered *atomic.Int32
+}
+
+func (s *versionOfferStream) RecvMsg(message any) error {
+	if err := s.ClientStream.RecvMsg(message); err != nil {
+		return err
+	}
+	item, ok := message.(*protos.WorkItem)
+	if !ok {
+		return nil
+	}
+	if activity := item.GetActivityRequest(); activity.GetName() == s.name && activity.GetVersion().GetValue() == "2.0" {
+		s.offered.Add(1)
+	}
+	for _, event := range item.GetOrchestratorRequest().GetNewEvents() {
+		if started := event.GetExecutionStarted(); started.GetName() == s.name && started.GetVersion().GetValue() == "2.0" {
+			s.offered.Add(1)
+		}
+	}
+	return nil
 }

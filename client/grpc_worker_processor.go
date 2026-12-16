@@ -290,18 +290,6 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 ) workItemSettlement {
 	pastEvents := request.PastEvents
 	if request.RequiresHistoryStreaming {
-		// New events take precedence in orchestrationWorkItemIdentity, so an
-		// identity found there is final and the history needn't be streamed to
-		// reject the work item. The service doesn't screen work items when a
-		// kind is unrestricted; see workItemFiltersToProto.
-		if w.options.workItemFilters != nil {
-			name, version, ok := orchestrationWorkItemIdentity(nil, request.NewEvents)
-			if ok && !matchesWorkItemFilters(w.options.workItemFilters, true, name, version) {
-				w.logger.Warnf("%s: orchestration work item does not match configured filters; abandoning it", request.InstanceId)
-				_ = w.wait(ctx, w.options.reconnectBaseDelay)
-				return w.abandonOrchestration(ctx, client, completionToken)
-			}
-		}
 		history, err := w.streamHistory(ctx, client, request)
 		if err != nil {
 			w.logger.Errorf("%s: failed to stream required orchestration history: %v", request.InstanceId, err)
@@ -322,7 +310,7 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	}
 	if w.options.workItemFilters != nil {
 		name, version, ok := orchestrationWorkItemIdentity(pastEvents, request.NewEvents)
-		if ok && !matchesWorkItemFilters(w.options.workItemFilters, true, name, version) {
+		if ok && !w.matchesTaskWorkItemFilters(true, name, version) {
 			w.logger.Warnf("%s: orchestration work item does not match configured filters; abandoning it", request.InstanceId)
 			_ = w.wait(ctx, w.options.reconnectBaseDelay)
 			return w.abandonOrchestration(ctx, client, completionToken)
@@ -594,7 +582,7 @@ func (w *TaskHubGrpcWorker) processActivity(
 		)
 		return w.abandonActivity(ctx, client, completionToken)
 	}
-	if !matchesWorkItemFilters(w.options.workItemFilters, false, request.Name, request.Version.GetValue()) {
+	if !w.matchesTaskWorkItemFilters(false, request.Name, request.Version.GetValue()) {
 		w.logger.Warnf(
 			"%s/%s#%d: activity work item does not match configured filters; abandoning it",
 			request.OrchestrationInstance.InstanceId,
