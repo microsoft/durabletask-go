@@ -81,8 +81,10 @@ recreation legitimately removes the new generation. If cleanup fails, the
 removed entity state stays deleted.
 
 `Delete` also removes a job whose stored state can no longer be decoded. It
-cleans up the orchestration only if the orchestration ID can still be read from
-that state. `ListJobs` reports such jobs in `UnreadableJobs` instead of failing
+cleans up the orchestration only if that state still holds a run token and the
+generation-specific orchestration ID derived from this job's ID and that token.
+Any other ID might belong to an unrelated orchestration, so it is left alone.
+`ListJobs` reports such jobs in `UnreadableJobs` instead of failing
 the page; `GetJob` still returns the decoding error.
 
 ### Run fencing
@@ -264,8 +266,12 @@ client reconstructs the typed error across the orchestration boundary and
   failures such as a backend read or storage write error. An instance that was
   purged, or restarted and is no longer terminal, after it was listed has
   nothing left to export: it is skipped with a warning log and counted as
-  scanned but not exported. The .NET SDK instead fails the page for such an
-  instance. A page whose instances still fail is
+  scanned but not exported, and the cursor moves past it. A job does not
+  revisit instance IDs behind its cursor, so if a restarted instance completes
+  again later, its new execution is not exported. This also applies to an
+  instance restarted just after it was exported; continuous export does not
+  cover instance IDs reused behind the cursor. The .NET SDK instead fails the
+  page for such an instance. A page whose instances still fail is
   attempted three times in total, waiting 1 minute before the second attempt and
   2 minutes before the third; the third attempt fails the page instead of
   waiting again.

@@ -859,11 +859,27 @@ func TestEntityDeletesCorruptState(t *testing.T) {
 
 	t.Run("state with a mistyped field", func(t *testing.T) {
 		harness := newEntityHarness(t, "job-1")
-		harness.state = wrapperspb.String(`{"Status":"bogus","OrchestratorInstanceId":"ExportJob-job-1-token"}`)
+		harness.state = wrapperspb.String(`{"Status":"bogus","RunToken":"token","OrchestratorInstanceId":"ExportJob-job-1-token"}`)
 		_, err := harness.tryCall(getOperation, nil)
 		require.Error(t, err)
 		result := harness.call(deleteOperation, nil)
 		assert.JSONEq(t, `"ExportJob-job-1-token"`, result)
 		assert.False(t, harness.hasState())
 	})
+
+	// An ID that is not this job's generation-specific ID could belong to an
+	// unrelated orchestration, so it must not be returned for cleanup.
+	for name, raw := range map[string]string{
+		"foreign ID":        `{"Status":"bogus","RunToken":"token","OrchestratorInstanceId":"customer-orchestration"}`,
+		"another job's ID":  `{"Status":"bogus","RunToken":"token","OrchestratorInstanceId":"ExportJob-job-2-token"}`,
+		"missing run token": `{"Status":"bogus","OrchestratorInstanceId":"ExportJob-job-1-"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			harness := newEntityHarness(t, "job-1")
+			harness.state = wrapperspb.String(raw)
+			result := harness.call(deleteOperation, nil)
+			assert.JSONEq(t, `""`, result)
+			assert.False(t, harness.hasState())
+		})
+	}
 }

@@ -121,22 +121,39 @@ func exportJobEntity(ctx *task.EntityContext) (any, error) {
 }
 
 // deleteExportJob clears the job's state and returns the orchestration ID of
-// the generation it removed. Only that field is decoded, so state that fails to
-// decode as a whole still yields the ID when the field itself is readable;
-// otherwise the job is deleted without an orchestration to clean up.
+// the generation it removed, which the client then terminates and purges.
+//
+// State that fails to decode is still deleted, but its orchestration ID is
+// returned only when it is the generation-specific ID this job would have
+// reserved for the recovered run token. Otherwise the ID cannot be shown to
+// belong to this job, and cleanup could destroy an unrelated orchestration.
 func deleteExportJob(ctx *task.EntityContext) string {
+	rawState, ok := ctx.GetRawState()
+	if !ok || rawState == "" {
+		ctx.DeleteState()
+		return ""
+	}
+	var state ExportJobState
+	decodeErr := json.Unmarshal([]byte(rawState), &state)
+	ctx.DeleteState()
+	if decodeErr == nil {
+		return state.OrchestratorInstanceID
+	}
+
 	var captured struct {
 		OrchestratorInstanceID string `json:"OrchestratorInstanceId"`
+		RunToken               string `json:"RunToken"`
 	}
-	if rawState, ok := ctx.GetRawState(); ok && rawState != "" {
-		if err := json.Unmarshal([]byte(rawState), &captured); err != nil {
-			ctx.Logger().Warn("deleting an export job whose state cannot be read; its orchestration is not cleaned up",
-				"jobId", ctx.ID.Key, "error", err)
-			captured.OrchestratorInstanceID = ""
-		}
+	if err := json.Unmarshal([]byte(rawState), &captured); err == nil &&
+		captured.RunToken != "" &&
+		captured.OrchestratorInstanceID == OrchestratorInstanceIDPrefix+ctx.ID.Key+"-"+captured.RunToken {
+		ctx.Logger().Warn("deleted an export job whose state cannot be read",
+			"jobId", ctx.ID.Key, "error", decodeErr)
+		return captured.OrchestratorInstanceID
 	}
-	ctx.DeleteState()
-	return captured.OrchestratorInstanceID
+	ctx.Logger().Warn("deleted an export job whose state cannot be read; its orchestration is not cleaned up",
+		"jobId", ctx.ID.Key, "error", decodeErr)
+	return ""
 }
 
 // newRunToken mints the fencing token of a new job generation.
