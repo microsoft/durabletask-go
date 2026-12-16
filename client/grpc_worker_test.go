@@ -1365,6 +1365,43 @@ func TestTaskHubGrpcWorkerBoundsOversizedEntityResultFailure(t *testing.T) {
 	}
 }
 
+func TestTaskHubGrpcWorkerOmitsRepeatedDiagnosticFromCompactEntityFailure(t *testing.T) {
+	const (
+		maxBytes   = 64 * 1024
+		operations = 100
+	)
+	client := new(fakeSchedulerClient)
+	worker := newFakeWorker(t, client, WithMaxOrchestratorCompletionBytes(maxBytes))
+	request := newFakeEntitySignalRequest("first", nil)
+	request.EntityState = wrapperspb.String(strings.Repeat("s", 48*1024))
+	for range operations - 1 {
+		request.OperationRequests = append(request.OperationRequests, newFakeEntitySignalRequest("next", nil).OperationRequests...)
+	}
+	worker.executor = &recordingExecutor{
+		executeEntity: func(_ context.Context, batch *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
+			results := make([]*protos.OperationResult, len(batch.Operations))
+			for i := range results {
+				results[i] = &protos.OperationResult{ResultType: &protos.OperationResult_Success{
+					Success: &protos.OperationResultSuccess{},
+				}}
+			}
+			return &protos.EntityBatchResult{EntityState: wrapperspb.String(strings.Repeat("n", maxBytes)), Results: results}, nil
+		},
+	}
+
+	worker.processEntityV2(context.Background(), client, "entity-token", request)
+
+	require.Len(t, client.entityCompletions, 1)
+	completion := client.entityCompletions[0]
+	require.LessOrEqual(t, proto.Size(completion), maxBytes)
+	require.Len(t, completion.Results, operations)
+	for _, result := range completion.Results {
+		details := result.GetFailure().GetFailureDetails()
+		require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), details.GetErrorType())
+		require.True(t, details.GetIsNonRetriable())
+	}
+}
+
 func TestTaskHubGrpcWorkerCompletesEntityFrameworkFailure(t *testing.T) {
 	client := new(fakeSchedulerClient)
 	worker := newFakeWorker(t, client)

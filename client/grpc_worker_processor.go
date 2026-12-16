@@ -893,8 +893,10 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 		executed := result.GetResults()
 		result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, executed, failure, entityEndedAt)
 		if proto.Size(result) > w.options.maxOrchestratorCompletionBytes {
-			// The operations' own failures may be what doesn't fit.
-			result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, nil, failure, entityEndedAt)
+			// The operations' own failures, or the diagnostic repeated for each
+			// operation, may be what doesn't fit; the log above keeps the message.
+			compact := &protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}
+			result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, nil, compact, entityEndedAt)
 		}
 		if size := proto.Size(result); size > w.options.maxOrchestratorCompletionBytes {
 			w.logger.Errorf(
