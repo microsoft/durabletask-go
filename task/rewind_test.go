@@ -30,6 +30,27 @@ func failedCompletionEvent() *protos.HistoryEvent {
 	}}
 }
 
+func TestRewindRejectsWorkerReleasedEntityLocks(t *testing.T) {
+	start := helpers.NewExecutionStartedEvent("workflow", "instance", nil, nil, nil, nil)
+	old := []*protos.HistoryEvent{
+		helpers.NewOrchestratorStartedEvent(),
+		start,
+		{EventId: 0, EventType: &protos.HistoryEvent_EntityLockRequested{EntityLockRequested: &protos.EntityLockRequestedEvent{
+			CriticalSectionId: "section", LockSet: []string{"@e@a"},
+		}}},
+		{EventId: -1, EventType: &protos.HistoryEvent_EntityLockGranted{EntityLockGranted: &protos.EntityLockGrantedEvent{CriticalSectionId: "section"}}},
+		// The worker's failure fallback records its unlocks with event ID -1.
+		{EventId: -1, EventType: &protos.HistoryEvent_EntityUnlockSent{EntityUnlockSent: &protos.EntityUnlockSentEvent{
+			CriticalSectionId: "section", TargetInstanceId: wrapperspb.String("@e@a"),
+		}}},
+		failedCompletionEvent(),
+	}
+	_, err := buildRewindResult("instance", old,
+		[]*protos.HistoryEvent{helpers.NewOrchestratorStartedEvent(), rewindEvent("")})
+	require.ErrorIs(t, err, api.ErrFeatureNotSupported)
+	require.ErrorContains(t, err, "released entity locks")
+}
+
 func TestRewindHistoryPreservesSuccessfulWork(t *testing.T) {
 	start := helpers.NewExecutionStartedEvent("workflow", "instance", wrapperspb.String(`"input"`), nil, nil, nil)
 	start.GetExecutionStarted().Tags = map[string]string{"tag": "value"}

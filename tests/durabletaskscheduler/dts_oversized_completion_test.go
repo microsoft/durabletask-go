@@ -161,3 +161,105 @@ func TestDTSEmulatorOversizedResponseReleasesHeldEntityLocks(t *testing.T) {
 	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, probe.RuntimeStatus, "%+v", probe.FailureDetails)
 	require.Equal(t, `"available"`, probe.SerializedOutput)
 }
+
+func TestDTSEmulatorOversizedResponseWithPendingLockAcquisition(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	key := uuid.NewString()
+	entities := []api.EntityID{
+		api.NewEntityID("oversizedpending", key+"-a"),
+		api.NewEntityID("oversizedpending", key+"-b"),
+	}
+	require.NoError(t, registry.AddEntityN("oversizedpending", func(*task.EntityContext) (any, error) {
+		return "available", nil
+	}))
+	require.NoError(t, registry.AddActivityN("DTSOversizedPendingActivity", func(task.ActivityContext) (any, error) {
+		return nil, errors.New("oversized actions should never be dispatched")
+	}))
+	require.NoError(t, registry.AddOrchestratorN("DTSOversizedPendingHolder", func(ctx *task.OrchestrationContext) (any, error) {
+		release, err := ctx.LockEntities(entities[1])
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		ctx.SetCustomStatus(`"holding"`)
+		return nil, ctx.WaitForSingleEvent("release", -1).Await(nil)
+	}))
+	require.NoError(t, registry.AddOrchestratorN("DTSOversizedPendingAcquirer", func(ctx *task.OrchestrationContext) (any, error) {
+		ctx.Go(func(ctx *task.OrchestrationContext) {
+			release, err := ctx.LockEntities(entities...)
+			if err == nil {
+				release()
+			}
+		})
+		if err := ctx.WaitForSingleEvent("fail", -1).Await(nil); err != nil {
+			return nil, err
+		}
+		return nil, ctx.CallActivity(
+			"DTSOversizedPendingActivity",
+			task.WithActivityInput(strings.Repeat("x", oversizedResultBytes)),
+		).Await(nil)
+	}))
+	require.NoError(t, registry.AddOrchestratorN("DTSOversizedPendingProbe", func(ctx *task.OrchestrationContext) (any, error) {
+		release, err := ctx.LockEntities(entities...)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		var output string
+		if err := ctx.CallEntity(entities[0], "get").Await(&output); err != nil {
+			return nil, err
+		}
+		return output, nil
+	}))
+	client, _, _ := startEmulatorClientAndWorker(t, registry)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	holderID, err := client.ScheduleNewOrchestration(ctx, "DTSOversizedPendingHolder",
+		api.WithInstanceID(uniqueInstanceID("go-oversized-pending-holder")))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		metadata, err := client.FetchOrchestrationMetadata(ctx, holderID, api.WithFetchPayloads(true))
+		return err == nil && metadata.SerializedCustomStatus == `"holding"`
+	}, 20*time.Second, 100*time.Millisecond)
+
+	acquirerID, err := client.ScheduleNewOrchestration(ctx, "DTSOversizedPendingAcquirer",
+		api.WithInstanceID(uniqueInstanceID("go-oversized-pending-acquirer")))
+	require.NoError(t, err)
+	// Wait until acquisition holds the first entity and is blocked at the second.
+	require.Eventually(t, func() bool {
+		page, err := client.QueryEntities(ctx, api.EntityQuery{
+			InstanceIDStartsWith: entities[0].String(),
+			IncludeTransient:     true,
+		})
+		if err != nil || page == nil {
+			return false
+		}
+		for _, metadata := range page.Entities {
+			if metadata != nil && metadata.InstanceID == entities[0] && metadata.LockedBy == string(acquirerID) {
+				return true
+			}
+		}
+		return false
+	}, 20*time.Second, 100*time.Millisecond)
+	require.NoError(t, client.RaiseEvent(ctx, acquirerID, "fail"))
+	acquirer, err := client.WaitForOrchestrationCompletion(ctx, acquirerID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_FAILED, acquirer.RuntimeStatus)
+	require.Equal(t, api.ErrorTypeOrchestratorResponseTooLarge, acquirer.FailureDetails.ErrorType)
+
+	require.NoError(t, client.RaiseEvent(ctx, holderID, "release"))
+	holder, err := client.WaitForOrchestrationCompletion(ctx, holderID)
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, holder.RuntimeStatus)
+
+	probeID, err := client.ScheduleNewOrchestration(ctx, "DTSOversizedPendingProbe",
+		api.WithInstanceID(uniqueInstanceID("go-oversized-pending-probe")))
+	require.NoError(t, err)
+	probeCtx, probeCancel := context.WithTimeout(ctx, 20*time.Second)
+	defer probeCancel()
+	probe, err := client.WaitForOrchestrationCompletion(probeCtx, probeID, api.WithFetchPayloads(true))
+	require.NoError(t, err, "both entities must be lockable after the failed acquirer's pending grant")
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, probe.RuntimeStatus, "%+v", probe.FailureDetails)
+	require.Equal(t, `"available"`, probe.SerializedOutput)
+}

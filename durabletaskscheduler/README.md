@@ -186,11 +186,16 @@ configured send limit becomes the bound instead. The worker validates each
 completion after large-payload externalization. An orchestration response that
 still exceeds the bound fails the orchestration once with
 `OrchestratorResponseTooLarge`, and the failure still releases any entity locks
-the orchestration holds. An oversized activity result fails the activity once
+the orchestration holds. If those unlocks don't all fit in the bound, the
+worker sends the ones that fit and logs an error; run `CleanEntityStorage` to
+release the rest. The Go worker can't rewind an orchestration whose locks it
+released this way. An oversized activity result fails the activity once
 with the non-retriable `ActivityResponseTooLarge`. An oversized entity batch
 result isn't applied: the entity state is unchanged, its calls fail with the
 non-retriable `EntityResultTooLarge`, and its signals are dropped with an error
-log. Without these checks DTS would reject the completion and the work item
+log. If the entity's state and the routing of its operations alone exceed the
+bound, no result for the batch can fit; the worker logs an error and the batch
+runs again. Without these checks DTS would reject the completion and the work item
 would run again indefinitely. The legacy
 `isPartial`/`chunkIndex` response fields are deprecated; the Go worker does not
 use them because validation against the current DTS emulator did not provide a

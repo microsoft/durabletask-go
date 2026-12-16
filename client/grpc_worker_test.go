@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1322,6 +1323,48 @@ func TestTaskHubGrpcWorkerAbandonsUnsupportedEntityParameters(t *testing.T) {
 	}
 }
 
+func TestTaskHubGrpcWorkerBoundsOversizedEntityResultFailure(t *testing.T) {
+	const maxBytes = 64 * 1024
+	client := new(fakeSchedulerClient)
+	worker := newFakeWorker(t, client, WithMaxOrchestratorCompletionBytes(maxBytes))
+	state := wrapperspb.String(strings.Repeat("s", maxBytes-4096))
+	request := newFakeEntitySignalRequest("first", nil)
+	request.EntityState = state
+	for range 3 {
+		request.OperationRequests = append(request.OperationRequests, newFakeEntitySignalRequest("next", nil).OperationRequests...)
+	}
+	worker.executor = &recordingExecutor{
+		executeEntity: func(_ context.Context, batch *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
+			// Each operation fails with a large error, so keeping those failures
+			// would not fit either.
+			results := make([]*protos.OperationResult, len(batch.Operations))
+			for i := range results {
+				results[i] = &protos.OperationResult{ResultType: &protos.OperationResult_Failure{
+					Failure: &protos.OperationResultFailure{FailureDetails: &protos.TaskFailureDetails{
+						ErrorMessage: strings.Repeat("e", maxBytes/2),
+					}},
+				}}
+			}
+			return &protos.EntityBatchResult{EntityState: wrapperspb.String("changed"), Results: results}, nil
+		},
+	}
+
+	worker.processEntityV2(context.Background(), client, "entity-token", request)
+
+	require.Len(t, client.entityCompletions, 1)
+	completion := client.entityCompletions[0]
+	require.LessOrEqual(t, proto.Size(completion), maxBytes)
+	require.Nil(t, completion.FailureDetails)
+	require.Same(t, state, completion.EntityState, "the original state is kept")
+	require.Len(t, completion.Results, 4)
+	require.Len(t, completion.OperationInfos, 4)
+	for _, result := range completion.Results {
+		details := result.GetFailure().GetFailureDetails()
+		require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), details.GetErrorType())
+		require.True(t, details.GetIsNonRetriable())
+	}
+}
+
 func TestTaskHubGrpcWorkerCompletesEntityFrameworkFailure(t *testing.T) {
 	client := new(fakeSchedulerClient)
 	worker := newFakeWorker(t, client)
@@ -1826,7 +1869,9 @@ func TestFailOversizedOrchestratorResponsePreservesValidResponse(t *testing.T) {
 			helpers.NewScheduleTaskAction(1, "small", wrapperspb.String("input")),
 		},
 	}
-	require.Same(t, response, failOversizedOrchestratorResponse(response, DefaultMaxOrchestratorCompletionBytes))
+	unchanged, dropped := failOversizedOrchestratorResponse(response, DefaultMaxOrchestratorCompletionBytes)
+	require.Same(t, response, unchanged)
+	require.Zero(t, dropped)
 }
 
 func TestFailOversizedOrchestratorResponseFailsLargeFanout(t *testing.T) {
@@ -1842,7 +1887,7 @@ func TestFailOversizedOrchestratorResponseFailsLargeFanout(t *testing.T) {
 	}
 	require.Greater(t, proto.Size(response), maxBytes)
 
-	bounded := failOversizedOrchestratorResponse(response, maxBytes)
+	bounded, _ := failOversizedOrchestratorResponse(response, maxBytes)
 	require.NotSame(t, response, bounded)
 	require.LessOrEqual(t, proto.Size(bounded), maxBytes)
 	require.Equal(t, response.InstanceId, bounded.InstanceId)
@@ -1881,7 +1926,7 @@ func TestFailOversizedOrchestratorResponseReleasesHeldEntityLocks(t *testing.T) 
 		},
 	}
 
-	bounded := failOversizedOrchestratorResponse(response, maxBytes,
+	bounded, dropped := failOversizedOrchestratorResponse(response, maxBytes,
 		[]*protos.HistoryEvent{lockRequested}, []*protos.HistoryEvent{releasedInHistory})
 	require.Len(t, bounded.Actions, 3)
 	require.Same(t, emitted, bounded.Actions[0], "the response's own unlock is kept")
@@ -1893,6 +1938,39 @@ func TestFailOversizedOrchestratorResponseReleasesHeldEntityLocks(t *testing.T) 
 	failure := bounded.Actions[2].GetCompleteOrchestration()
 	require.Equal(t, string(api.ErrorTypeOrchestratorResponseTooLarge), failure.GetFailureDetails().GetErrorType())
 	require.LessOrEqual(t, proto.Size(bounded), maxBytes)
+	require.Zero(t, dropped)
+}
+
+func TestFailOversizedOrchestratorResponseBoundsUnlocks(t *testing.T) {
+	const (
+		maxBytes = 4096
+		entities = 500
+	)
+	lockSet := make([]string, entities)
+	for i := range lockSet {
+		lockSet[i] = "@e@" + strconv.Itoa(i)
+	}
+	// A compact lock request fits, but one unlock per entity repeats the
+	// critical section and owner and doesn't.
+	lockRequested := &protos.HistoryEvent{EventId: 1, EventType: &protos.HistoryEvent_EntityLockRequested{
+		EntityLockRequested: &protos.EntityLockRequestedEvent{CriticalSectionId: "section", LockSet: lockSet},
+	}}
+	response := &protos.OrchestratorResponse{
+		InstanceId:      "instance",
+		CompletionToken: "token",
+		Actions: []*protos.OrchestratorAction{
+			helpers.NewScheduleTaskAction(2, "big", wrapperspb.String(strings.Repeat("x", 2*maxBytes))),
+		},
+	}
+
+	bounded, dropped := failOversizedOrchestratorResponse(response, maxBytes, []*protos.HistoryEvent{lockRequested})
+	require.LessOrEqual(t, proto.Size(bounded), maxBytes)
+	require.Positive(t, dropped)
+	require.Equal(t, entities, len(bounded.Actions)-1+dropped)
+	for i, action := range bounded.Actions[:len(bounded.Actions)-1] {
+		require.Equal(t, lockSet[i], action.GetSendEntityMessage().GetEntityUnlockSent().GetTargetInstanceId().GetValue())
+	}
+	require.NotNil(t, bounded.Actions[len(bounded.Actions)-1].GetCompleteOrchestration())
 }
 
 func TestFailOversizedOrchestratorResponseIdentifiesOversizedAction(t *testing.T) {
@@ -1904,7 +1982,7 @@ func TestFailOversizedOrchestratorResponseIdentifiesOversizedAction(t *testing.T
 			helpers.NewScheduleTaskAction(42, "oversized", wrapperspb.String(strings.Repeat("x", maxBytes*2))),
 		},
 	}
-	bounded := failOversizedOrchestratorResponse(response, maxBytes)
+	bounded, _ := failOversizedOrchestratorResponse(response, maxBytes)
 	failure := bounded.Actions[0].GetCompleteOrchestration().GetFailureDetails()
 	require.Contains(t, failure.GetErrorMessage(), "action 42")
 	require.Contains(t, failure.GetErrorMessage(), "large-payload externalization")

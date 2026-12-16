@@ -32,6 +32,16 @@ func buildRewindResult(id api.InstanceID, oldEvents, newEvents []*protos.History
 	failedTasks := make(map[int32]struct{})
 	failureSeen := false
 	for _, event := range oldEvents {
+		// The worker releases held locks when it replaces an unsendable response
+		// with a failure. Those unlocks have no matching action in orchestrator
+		// code, and replaying the earlier lock grant would treat entities that
+		// were already released as still held.
+		if event.GetEntityUnlockSent() != nil && event.GetEventId() < 0 {
+			return nil, fmt.Errorf("Go SDK cannot safely rewind this history: the worker released entity locks when the orchestration failed (event %d): %w",
+				event.GetEventId(), api.ErrFeatureNotSupported)
+		}
+	}
+	for _, event := range oldEvents {
 		// ponytail: only lifecycle markers may follow one operation failure;
 		// broader recovery needs dependency-aware history selection.
 		if failureSeen && event.GetOrchestratorStarted() == nil &&
