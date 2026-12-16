@@ -116,6 +116,15 @@ func TestDTSParityHistoryReads(t *testing.T) {
 
 		_, err := client.GetOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: first.ExecutionID})
 		require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+
+		delivered := 0
+		err = client.StreamOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: first.ExecutionID},
+			func(*api.HistoryEvent) error {
+				delivered++
+				return nil
+			})
+		require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+		assert.Zero(t, delivered, "a pinned stream must not deliver another execution's events")
 	})
 
 	t.Run("nonexistent instance", func(t *testing.T) {
