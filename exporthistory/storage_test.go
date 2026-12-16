@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -15,13 +16,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	azlog "github.com/Azure/azure-sdk-for-go/sdk/azcore/log"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/failure"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -296,6 +300,223 @@ func TestNewAzureBlobHistoryStoreValidation(t *testing.T) {
 		AllowInsecureHTTP: true,
 	})
 	require.NoError(t, err)
+}
+
+func TestAzureBlobHistoryStoreRedactsWrappedSASFailures(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net/primary"
+	for _, operation := range []string{"create", "upload"} {
+		t.Run(operation, func(t *testing.T) {
+			store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+				ConnectionString: testConnectionString,
+				ContainerName:    "primary",
+			})
+			require.NoError(t, err)
+			requestErr := &url.Error{Op: "Put", URL: endpoint + "?sv=test&sig=synthetic", Err: context.DeadlineExceeded}
+			source := fmt.Errorf("retries exhausted: %w", requestErr)
+			if operation == "upload" {
+				source = &url.Error{Op: "Put", URL: endpoint, Err: source}
+			}
+			store.createContainerHook = func(context.Context, string) error {
+				if operation == "create" {
+					return source
+				}
+				return nil
+			}
+			store.uploadBlobHook = func(context.Context, string, string, io.Reader, *blockblob.CommitBlockListOptions) error {
+				return source
+			}
+			err = store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, operation+" export")
+			var original, clean *url.Error
+			require.ErrorAs(t, source, &original)
+			require.ErrorAs(t, err, &clean)
+			require.Equal(t, endpoint, clean.URL)
+			require.Equal(t, original.Timeout(), clean.Timeout(), "sanitizing must not change the timeout classification")
+			require.Contains(t, requestErr.URL, "sig=synthetic")
+			require.NotContains(t, failure.FromError(err).String(), "synthetic")
+		})
+	}
+}
+
+func newSignedHistoryStore(t *testing.T, signatureKey string, handler http.HandlerFunc) *AzureBlobHistoryStore {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+		ConnectionString:  "BlobEndpoint=" + server.URL + "/account;SharedAccessSignature=sv=test&" + signatureKey + "=synthetic",
+		ContainerName:     "primary",
+		AllowInsecureHTTP: true,
+	})
+	require.NoError(t, err)
+	return store
+}
+
+func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
+	for _, key := range []string{"sig", "Sig", "SIG"} {
+		t.Run(key, func(t *testing.T) {
+			checkRedactedSASResponse(t, key)
+		})
+	}
+}
+
+func checkRedactedSASResponse(t *testing.T, key string) {
+	t.Helper()
+	var logs strings.Builder
+	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
+	t.Cleanup(func() { azlog.SetListener(nil) })
+	store := newSignedHistoryStore(t, key, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "synthetic", r.URL.Query().Get(key))
+		w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
+		w.Header().Set("x-ms-request-id", "test-request")
+		w.Header().Set("Retry-After", "15")
+		w.Header().Set("Location", r.URL.String())
+		http.Error(w, r.URL.String(), http.StatusForbidden)
+	})
+	err := store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
+	var responseErr *azcore.ResponseError
+	require.ErrorAs(t, err, &responseErr)
+	require.Equal(t, http.StatusForbidden, responseErr.StatusCode)
+	require.Equal(t, "AuthorizationPermissionMismatch", responseErr.ErrorCode)
+	require.Empty(t, responseErr.RawResponse.Request.URL.RawQuery)
+	assert.Equal(t, "test-request", responseErr.RawResponse.Header.Get("x-ms-request-id"))
+	assert.Equal(t, "15", responseErr.RawResponse.Header.Get("Retry-After"))
+	require.Empty(t, responseErr.RawResponse.Header.Get("Location"))
+	require.NotContains(t, failure.FromError(err).String(), "synthetic")
+	require.Contains(t, logs.String(), "AuthorizationPermissionMismatch")
+	require.NotContains(t, logs.String(), "synthetic")
+}
+
+func TestAzureBlobHistoryStoreRedactsUnexpectedOK(t *testing.T) {
+	var logs strings.Builder
+	azlog.SetListener(func(event azlog.Event, message string) {
+		if event == azlog.EventResponseError {
+			logs.WriteString(message)
+		}
+	})
+	t.Cleanup(func() { azlog.SetListener(nil) })
+	store := newSignedHistoryStore(t, "sig", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
+		http.Error(w, r.RequestURI, http.StatusOK)
+	})
+	err := store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
+	var responseErr *azcore.ResponseError
+	require.ErrorAs(t, err, &responseErr)
+	require.Equal(t, http.StatusOK, responseErr.StatusCode)
+	require.Contains(t, logs.String(), "200")
+	require.NotContains(t, logs.String(), "synthetic")
+}
+
+func TestAzureBlobHistoryStoreRedactsRedirectFailures(t *testing.T) {
+	for _, location := range []string{"/redirected?sig=redirect-marker", "/bad%zz?sig=redirect-marker"} {
+		t.Run(location, func(t *testing.T) {
+			var logs strings.Builder
+			azlog.SetListener(func(event azlog.Event, message string) {
+				if event == azlog.EventResponse || event == azlog.EventRetryPolicy {
+					logs.WriteString(message)
+				}
+			})
+			t.Cleanup(func() { azlog.SetListener(nil) })
+			store := newSignedHistoryStore(t, "sig", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirected" {
+					assert.Equal(t, "redirect-marker", r.URL.Query().Get("sig"))
+					panic(http.ErrAbortHandler)
+				}
+				w.Header().Set("Location", location)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			})
+			ctx := policy.WithRetryOptions(t.Context(), policy.RetryOptions{MaxRetries: -1})
+			err := store.Write(ctx, ExportObject{Container: "primary", Name: "history.json"})
+			var requestErr *url.Error
+			require.ErrorAs(t, err, &requestErr)
+			if strings.HasPrefix(location, "/redirected") {
+				require.True(t, strings.HasSuffix(requestErr.URL, "/redirected"), requestErr.URL)
+			} else {
+				require.ErrorContains(t, err, "invalid redirect location")
+			}
+			require.Contains(t, logs.String(), "ERROR")
+			for _, marker := range []string{"synthetic", "redirect-marker"} {
+				assert.NotContains(t, logs.String(), marker)
+				assert.NotContains(t, failure.FromError(err).String(), marker)
+			}
+		})
+	}
+}
+
+func TestAzureBlobHistoryStoreKeepsRetryAfterOnTruncatedBody(t *testing.T) {
+	var logs strings.Builder
+	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
+	t.Cleanup(func() { azlog.SetListener(nil) })
+	var requests atomic.Int32
+	store := newSignedHistoryStore(t, "sig", func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "15")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("partial"))
+	})
+	var captured *http.Response
+	ctx := policy.WithCaptureResponse(t.Context(), &captured)
+	ctx = policy.WithRetryOptions(ctx, policy.RetryOptions{
+		MaxRetries:    1,
+		RetryDelay:    time.Millisecond,
+		MaxRetryDelay: 10 * time.Second,
+	})
+	err := store.Write(ctx, ExportObject{Container: "primary", Name: "history.json"})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NotContains(t, failure.FromError(err).String(), "synthetic")
+	require.Contains(t, logs.String(), "unexpected EOF")
+	require.NotContains(t, logs.String(), "synthetic")
+	require.NotNil(t, captured)
+	require.Equal(t, "15", captured.Header.Get("Retry-After"))
+	require.Empty(t, captured.Request.URL.RawQuery)
+	require.Equal(t, int32(1), requests.Load(), "a Retry-After beyond MaxRetryDelay must stop the SDK's own backoff")
+}
+
+type nonRetriableError struct{ error }
+
+func (e nonRetriableError) Unwrap() error    { return e.error }
+func (nonRetriableError) NonRetriable() bool { return true }
+
+func TestAzureBlobHistoryStoreKeepsReaderErrorClassification(t *testing.T) {
+	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+		ConnectionString: testConnectionString,
+		ContainerName:    "primary",
+	})
+	require.NoError(t, err)
+	store.createContainerHook = func(context.Context, string) error { return nil }
+	signed := &url.Error{Op: "Get", URL: "https://example.invalid/history?sig=synthetic", Err: io.ErrUnexpectedEOF}
+	err = store.Write(t.Context(), ExportObject{
+		Container: "primary",
+		Name:      "history.json",
+		Content:   iotest.ErrReader(api.WrapInvalidArgument(nonRetriableError{signed})),
+	})
+	require.ErrorIs(t, err, api.ErrInvalidArgument)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	details := failure.FromError(err)
+	require.True(t, details.GetIsNonRetriable())
+	require.NotContains(t, details.String(), "synthetic")
+}
+
+func TestAzureBlobHistoryStoreRedactsJoinedReaderErrors(t *testing.T) {
+	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+		ConnectionString: testConnectionString,
+		ContainerName:    "primary",
+	})
+	require.NoError(t, err)
+	store.createContainerHook = func(context.Context, string) error { return nil }
+	plain := &url.Error{Op: "Get", URL: "https://example.invalid/history", Err: context.Canceled}
+	signed := &url.Error{Op: "Get", URL: plain.URL + "?sig=synthetic", Err: context.DeadlineExceeded}
+	for _, joined := range []error{errors.Join(plain, signed), errors.Join(signed, plain)} {
+		err := store.Write(t.Context(), ExportObject{
+			Container: "primary",
+			Name:      "history.json",
+			Content:   iotest.ErrReader(fmt.Errorf("source failed: %w", joined)),
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotContains(t, failure.FromError(err).String(), "synthetic")
+	}
 }
 
 func TestAzureBlobHistoryStoreRejectsDisallowedContainers(t *testing.T) {
