@@ -427,15 +427,15 @@ func ToRuntimeStatusString(status protos.OrchestrationStatus) string {
 }
 
 // FromRuntimeStatusString parses a string produced by ToRuntimeStatusString.
+// Decimal values are accepted whether or not they are known, so JSON written
+// before a status was added to this SDK stays readable after it is added.
 // Unrecognized names return an error rather than a default status.
 func FromRuntimeStatusString(status string) (protos.OrchestrationStatus, error) {
 	if value, ok := protos.OrchestrationStatus_value[runtimeStatusPrefix+status]; ok {
 		return protos.OrchestrationStatus(value), nil
 	}
 	if value, err := strconv.ParseInt(status, 10, 32); err == nil {
-		if _, known := protos.OrchestrationStatus_name[int32(value)]; !known {
-			return protos.OrchestrationStatus(value), nil
-		}
+		return protos.OrchestrationStatus(value), nil
 	}
 	return 0, fmt.Errorf("unknown orchestration runtime status %q", status)
 }
