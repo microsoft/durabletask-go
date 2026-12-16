@@ -524,8 +524,8 @@ func TestFailedEntityBatchReportsDroppedSignals(t *testing.T) {
 	signal := signalEvent("add")
 	s.deliverEntityLocked("@counter@a", signal)
 	item := s.nextEntityWorkItemLocked(nil, 1)
-	require.NotNil(t, item)
 	s.mu.Unlock()
+	require.NotNil(t, item)
 
 	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
 		CompletionToken: item.GetCompletionToken(),
@@ -545,8 +545,8 @@ func TestEntityStartOfRunningOrchestrationIsReported(t *testing.T) {
 	existing := s.newInstanceLocked("existing", "orchestrator", nil, nil, nil, nil, nil, nil)
 	s.deliverEntityLocked("@counter@a", signalEvent("start"))
 	item := s.nextEntityWorkItemLocked(nil, 1)
-	require.NotNil(t, item)
 	s.mu.Unlock()
+	require.NotNil(t, item)
 
 	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
 		CompletionToken: item.GetCompletionToken(),

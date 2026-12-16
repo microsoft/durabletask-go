@@ -85,7 +85,8 @@ type options struct {
 
 // WithLogger sets the logger used by the worker, client, and in-memory
 // service. The service logs a warning when it drops an entity signal or skips
-// an entity-started orchestration. By default, the host discards log output.
+// an entity-started orchestration. By default, or if logger is nil, the host
+// discards log output.
 func WithLogger(logger api.Logger) Option {
 	return func(o *options) { o.logger = logger }
 }

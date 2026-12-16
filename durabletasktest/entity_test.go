@@ -530,7 +530,7 @@ func TestSkippedEntityStartedOrchestrationIsReportedInTestLog(t *testing.T) {
 	require.NoError(t, r.AddEntityN("starter", func(ctx *task.EntityContext) (any, error) {
 		return nil, ctx.StartNewOrchestration("Waiter", task.WithEntityStartOrchestrationInstanceID("busy"))
 	}))
-	host := durabletasktest.New(recorder, r)
+	host := durabletasktest.New(recorder, r, durabletasktest.WithLogger(nil))
 	c := host.Client()
 	ctx := testContext(t)
 
@@ -542,7 +542,7 @@ func TestSkippedEntityStartedOrchestrationIsReportedInTestLog(t *testing.T) {
 	require.NoError(t, c.SignalEntity(ctx, api.NewEntityID("starter", "a"), "start"))
 	require.Eventually(t, func() bool {
 		return strings.Contains(recorder.logs.String(), `skipped orchestration "Waiter" started by entity "@starter@a": instance "busy" is already`)
-	}, 10*time.Second, 10*time.Millisecond, "New reports the skipped start in the test log without WithLogger")
+	}, 10*time.Second, 10*time.Millisecond, "New reports the skipped start in the test log with a nil logger")
 
 	require.NoError(t, c.RaiseEvent(ctx, id, "Continue"))
 	_, err = c.WaitForOrchestrationCompletion(ctx, id)
