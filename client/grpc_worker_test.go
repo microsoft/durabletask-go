@@ -933,6 +933,52 @@ func TestTaskHubGrpcWorkerLocallyRejectsFilteredWorkItems(t *testing.T) {
 	require.NoError(t, worker.Shutdown(context.Background()))
 }
 
+// A worker with an unrestricted kind sends no filters (issue #219), so it must
+// reject a mismatched orchestration from its new events without streaming the
+// history first. The history stream here blocks, so streaming would hang.
+func TestTaskHubGrpcWorkerRejectsFilteredOrchestrationBeforeStreamingHistory(t *testing.T) {
+	stream := newFakeWorkItemStream(1)
+	client := &fakeSchedulerClient{stream: stream, historyBlocks: true}
+	worker := newFakeWorker(
+		t,
+		client,
+		WithWorkItemFilters(&WorkItemFilters{
+			Orchestrations: []WorkItemFilter{{Name: "allowed-orchestration"}},
+		}),
+	)
+	worker.executor = &recordingExecutor{
+		executeOrchestrator: func(
+			context.Context, api.InstanceID, []*protos.HistoryEvent, []*protos.HistoryEvent,
+		) (*task.ExecutionResults, error) {
+			t.Error("a filtered orchestration must not run")
+			return &task.ExecutionResults{Response: &protos.OrchestratorResponse{}}, nil
+		},
+	}
+	stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
+		Request: &protos.WorkItem_OrchestratorRequest{OrchestratorRequest: &protos.OrchestratorRequest{
+			InstanceId:               "instance",
+			RequiresHistoryStreaming: true,
+			NewEvents: []*protos.HistoryEvent{{
+				EventType: &protos.HistoryEvent_ExecutionStarted{
+					ExecutionStarted: &protos.ExecutionStartedEvent{Name: "other-orchestration"},
+				},
+			}},
+		}},
+		CompletionToken: "orchestration-token",
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, worker.Start(ctx))
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return client.orchestrationAbandons == 1
+	}, time.Second, time.Millisecond)
+
+	cancel()
+	require.NoError(t, worker.Shutdown(context.Background()))
+}
+
 func TestTaskHubGrpcWorkerHydratesAndExternalizesLargePayloads(t *testing.T) {
 	store := payload.NewMemoryStore()
 	options := &api.LargePayloadOptions{
