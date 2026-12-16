@@ -2,6 +2,7 @@ package payload
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	azlog "github.com/Azure/azure-sdk-for-go/sdk/azcore/log"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/microsoft/durabletask-go/api"
@@ -25,6 +27,7 @@ type blobAccessRecorder struct {
 	mu         sync.Mutex
 	requests   []*http.Request
 	respond    func(*http.Request) *http.Response
+	err        error
 }
 
 func (r *blobAccessRecorder) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
@@ -42,6 +45,9 @@ func (r *blobAccessRecorder) Do(req *http.Request) (*http.Response, error) {
 	r.mu.Lock()
 	r.requests = append(r.requests, req.Clone(req.Context()))
 	r.mu.Unlock()
+	if r.err != nil {
+		return nil, r.err
+	}
 	response := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Length": {"7"}},
@@ -359,6 +365,83 @@ func TestAzureBlobStoreRejectsDestinationEscapes(t *testing.T) {
 	}
 	require.Zero(t, recorder.tokenCalls.Load())
 	require.Empty(t, recorder.recorded())
+}
+
+func TestAzureBlobStoreRedactsSASAfterRetries(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net"
+	var logs strings.Builder
+	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
+	t.Cleanup(func() { azlog.SetListener(nil) })
+	for _, operation := range []string{"create", "upload", "download"} {
+		t.Run(operation, func(t *testing.T) {
+			recorder := &blobAccessRecorder{err: errors.New("transport failed")}
+			opts := newAzureBlobClientOptions()
+			opts.Transport.(*http.Client).Transport = recorder
+			opts.Retry.MaxRetries = 1
+			opts.Retry.RetryDelay = time.Millisecond
+			store, err := newAzureBlobStore(blobAccessOptions(endpoint, "sas"), opts)
+			require.NoError(t, err)
+			if operation == "upload" {
+				store.createContainerHook = func(context.Context) error { return nil }
+			}
+			if operation == "download" {
+				_, err = store.Resolve(t.Context(), endpoint+"/mycontainer/blob")
+			} else {
+				_, err = store.Store(t.Context(), []byte("payload"))
+			}
+			require.ErrorIs(t, err, recorder.err)
+			require.ErrorContains(t, err, operation+" Azure Blob payload")
+			require.NotContains(t, err.Error(), "configured")
+			var requestErr *url.Error
+			require.ErrorAs(t, err, &requestErr)
+			require.Contains(t, requestErr.URL, endpoint+"/mycontainer")
+			require.NotContains(t, requestErr.URL, "?")
+			requests := recorder.recorded()
+			require.Len(t, requests, 2)
+			for _, req := range requests {
+				require.Equal(t, "configured", req.URL.Query().Get("sig"))
+			}
+		})
+	}
+	require.Contains(t, logs.String(), "transport failed")
+	require.NotContains(t, logs.String(), "configured")
+}
+
+func TestAzureBlobStorePreservesSignedPartialDownload(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net"
+	store, recorder := newAccessTestAzureBlobStore(t, blobAccessOptions(endpoint, "sas"))
+	recorder.respond = func(req *http.Request) *http.Response {
+		return &http.Response{
+			Request:    req,
+			StatusCode: http.StatusPartialContent,
+			Body:       io.NopCloser(strings.NewReader("payload")),
+		}
+	}
+	body, err := store.Resolve(t.Context(), endpoint+"/mycontainer/blob")
+	require.NoError(t, err)
+	require.Equal(t, "payload", string(body))
+}
+
+func TestAzureBlobStorePreservesBodyOnlyErrorCodes(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net"
+	store, recorder := newAccessTestAzureBlobStore(t, blobAccessOptions(endpoint, "sas"))
+	for _, body := range []string{
+		`<Error><Code>BlobNotFound</Code><Message>sig=configured</Message></Error>`,
+		`{"error":{"code":"BlobNotFound","message":"sig=configured"}}`,
+		`{"odata.error":{"code":"BlobNotFound"}}`,
+		`{"code":"BlobNotFound"}`,
+	} {
+		recorder.respond = func(req *http.Request) *http.Response {
+			return &http.Response{
+				Request:    req,
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+		}
+		_, err := store.Resolve(t.Context(), endpoint+"/mycontainer/missing")
+		require.ErrorIs(t, err, api.ErrLargePayloadReference)
+		require.NotContains(t, err.Error(), "configured")
+	}
 }
 
 func TestAzureBlobStoreUploadsStayPrimary(t *testing.T) {
