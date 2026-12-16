@@ -1022,6 +1022,8 @@ const projectedCompletionTokenBytes = 1024
 // at or below the threshold counts as inline, and a payload that could exceed
 // the maximum fails, as every run's externalization would. It compares the
 // result with the worker's completion bound, which reflects its send limit.
+// It assumes that a payload store's references are at most 2 KiB
+// (largepayload.ProjectedReferenceBytes).
 //
 // This is an estimate for a run that executes alone. A batch that combines a
 // run with other operations on the same schedule carries more, and the worker
