@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/microsoft/durabletask-go/internal/protos"
@@ -113,4 +114,46 @@ func Test_API_OrchestrationMetadata_RunningAndCompleteStatuses(t *testing.T) {
 		require.Falsef(t, metadata.IsComplete(), "status %v should not be complete", status)
 		require.Truef(t, metadata.IsRunning(), "status %v should be running", status)
 	}
+}
+
+func Test_API_OrchestrationMetadata_JSONRoundTripsKnownAndUnknownStatuses(t *testing.T) {
+	statuses := []protos.OrchestrationStatus{
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED,
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_SUSPENDED,
+		protos.OrchestrationStatus(99),
+	}
+	for _, status := range statuses {
+		encoded, err := json.Marshal(&OrchestrationMetadata{InstanceID: "abc", RuntimeStatus: status})
+		require.NoError(t, err)
+
+		var decoded OrchestrationMetadata
+		require.NoError(t, json.Unmarshal(encoded, &decoded))
+		require.Equal(t, status, decoded.RuntimeStatus)
+	}
+
+	encoded, err := json.Marshal(&OrchestrationMetadata{RuntimeStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED})
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"status":"COMPLETED"`)
+}
+
+func Test_API_OrchestrationMetadata_UnmarshalRejectsUnknownStatusName(t *testing.T) {
+	for _, status := range []string{"Completed", "", "BOGUS", "1.5", "99999999999"} {
+		var decoded OrchestrationMetadata
+		require.ErrorContainsf(t, json.Unmarshal([]byte(metadataJSONWithStatus(status)), &decoded), "status", "status %q", status)
+	}
+}
+
+// JSON written while a status was unknown stores it as a number. That JSON
+// must still decode once the SDK learns the status name.
+func Test_API_OrchestrationMetadata_UnmarshalAcceptsNumericKnownStatus(t *testing.T) {
+	var decoded OrchestrationMetadata
+	require.NoError(t, json.Unmarshal([]byte(metadataJSONWithStatus("0")), &decoded))
+	require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_RUNNING, decoded.RuntimeStatus)
+
+	require.NoError(t, json.Unmarshal([]byte(metadataJSONWithStatus("1")), &decoded))
+	require.Equal(t, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, decoded.RuntimeStatus)
+}
+
+func metadataJSONWithStatus(status string) string {
+	return `{"id":"abc","name":"n","status":"` + status + `","createdAt":"2024-01-01T00:00:00Z","lastUpdatedAt":"2024-01-01T00:00:00Z"}`
 }
