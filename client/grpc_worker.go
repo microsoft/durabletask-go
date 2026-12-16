@@ -483,6 +483,8 @@ func addUnversionedTaskNames(
 
 // WithWorkItemFilters restricts orchestration/activity names and versions and entity names accepted by the worker.
 // A nil per-kind list means no restriction for that kind. RejectAll* explicitly rejects a kind.
+// If any kind is unrestricted, the worker sends no filters to the service and
+// abandons work items that don't match, so other workers on the task hub can take them.
 func WithWorkItemFilters(filters *WorkItemFilters) TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		options.workItemFiltersConfigured = true
@@ -500,7 +502,8 @@ func WithWorkItemFilters(filters *WorkItemFilters) TaskHubGrpcWorkerOption {
 }
 
 // WithAutoWorkItemFilters derives task-name and task-version filters from the registry.
-// Explicit [WithWorkItemFilters] configuration takes precedence.
+// Explicit [WithWorkItemFilters] configuration takes precedence. A wildcard ("*")
+// registration leaves its kind unrestricted; see [WithWorkItemFilters].
 func WithAutoWorkItemFilters() TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		options.autoWorkItemFilters = true
@@ -1463,8 +1466,16 @@ func rejectDuplicateFilterNames(kind string, filters []WorkItemFilter) error {
 	return nil
 }
 
+// workItemFiltersToProto returns nil when any kind is unrestricted. DTS
+// delivers nothing of a kind whose list is empty while another kind's list
+// isn't, and the protocol can't express "unrestricted" for one kind, so such
+// a worker sends no filters and relies on the local check in
+// matchesWorkItemFilters and matchesEntityWorkItemFilters.
 func workItemFiltersToProto(filters *WorkItemFilters) *protos.WorkItemFilters {
-	if filters == nil {
+	if filters == nil ||
+		(!filters.RejectAllOrchestrations && len(filters.Orchestrations) == 0) ||
+		(!filters.RejectAllActivities && len(filters.Activities) == 0) ||
+		(!filters.RejectAllEntities && len(filters.Entities) == 0) {
 		return nil
 	}
 	result := &protos.WorkItemFilters{

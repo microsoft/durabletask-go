@@ -437,7 +437,9 @@ func TestTaskHubGrpcWorkerAdvertisesCapabilitiesAndCompletesActivity(t *testing.
 	require.EqualValues(t, 2, client.request.MaxConcurrentOrchestrationWorkItems)
 	require.EqualValues(t, 3, client.request.MaxConcurrentActivityWorkItems)
 	require.EqualValues(t, 4, client.request.MaxConcurrentEntityWorkItems)
-	require.Equal(t, "counter", client.request.WorkItemFilters.Entities[0].Name)
+	// Orchestrations and activities are unrestricted, so no filters are sent;
+	// see TestWorkItemFiltersToProtoOmitsFiltersWithUnrestrictedKind.
+	require.Nil(t, client.request.WorkItemFilters)
 	require.Equal(t, []protos.WorkerCapability{
 		protos.WorkerCapability_WORKER_CAPABILITY_HISTORY_STREAMING,
 	}, client.request.Capabilities)
@@ -612,6 +614,36 @@ func TestWorkItemFiltersApplyIndependentlyByKind(t *testing.T) {
 	})
 	require.Equal(t, helpers.RejectAllWorkItemFilterName, wire.Orchestrations[0].Name)
 	require.Equal(t, helpers.RejectAllWorkItemFilterName, wire.Activities[0].Name)
+	require.Equal(t, helpers.RejectAllWorkItemFilterName, wire.Entities[0].Name)
+}
+
+// DTS delivers nothing of a kind whose list is empty while another kind is
+// filtered, so a worker with an unrestricted kind sends no filters. See
+// https://github.com/microsoft/durabletask-go/issues/219.
+func TestWorkItemFiltersToProtoOmitsFiltersWithUnrestrictedKind(t *testing.T) {
+	named := []WorkItemFilter{{Name: "named"}}
+	for name, filters := range map[string]*WorkItemFilters{
+		"orchestrations": {RejectAllActivities: true, Entities: []string{"counter"}},
+		"activities":     {Orchestrations: named, RejectAllEntities: true},
+		"entities":       {Orchestrations: named, Activities: named},
+		"all":            {},
+	} {
+		require.Nil(t, workItemFiltersToProto(filters), name)
+	}
+
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddOrchestratorN("*", func(*task.OrchestrationContext) (any, error) { return nil, nil }))
+	require.NoError(t, registry.AddActivityN("activity", func(task.ActivityContext) (any, error) { return nil, nil }))
+	filters := workItemFiltersFromRegistry(registry.Snapshot(), nil, nil, nil)
+	require.Nil(t, workItemFiltersToProto(filters), "a wildcard orchestrator must not starve orchestrations")
+	require.True(t, matchesWorkItemFilters(filters, true, "any", ""))
+	require.False(t, matchesWorkItemFilters(filters, false, "other", ""))
+	require.False(t, matchesEntityWorkItemFilters(filters, "counter"))
+
+	wire := workItemFiltersToProto(&WorkItemFilters{Orchestrations: named, Activities: named, RejectAllEntities: true})
+	require.NotNil(t, wire)
+	require.Equal(t, "named", wire.Orchestrations[0].Name)
+	require.Equal(t, "named", wire.Activities[0].Name)
 	require.Equal(t, helpers.RejectAllWorkItemFilterName, wire.Entities[0].Name)
 }
 
@@ -801,6 +833,8 @@ func TestTaskHubGrpcWorkerAdvertisesExplicitCapabilitiesAndFilters(t *testing.T)
 		WithWorkItemFilters(&WorkItemFilters{
 			Orchestrations: []WorkItemFilter{{Name: "orchestration", Versions: []string{"v1", "v2"}}},
 			Activities:     []WorkItemFilter{{Name: "activity", Versions: []string{"v3"}}},
+			// An unrestricted kind would suppress filters on the wire.
+			RejectAllEntities: true,
 		}),
 	)
 

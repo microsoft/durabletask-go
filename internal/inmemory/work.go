@@ -255,8 +255,16 @@ func fittingNewEventCount(item *protos.WorkItem, events []*protos.HistoryEvent) 
 	return n
 }
 
+// unfiltered reports whether a stream accepts every work item. Like DTS, a
+// filter message whose lists are all empty is unrestricted, but otherwise a
+// kind with an empty list receives nothing.
+func unfiltered(filters *protos.WorkItemFilters) bool {
+	return filters == nil || (len(filters.GetOrchestrations()) == 0 &&
+		len(filters.GetActivities()) == 0 && len(filters.GetEntities()) == 0)
+}
+
 func matchesOrchestrationFilter(filters *protos.WorkItemFilters, inst *instance) bool {
-	if filters == nil || len(filters.GetOrchestrations()) == 0 {
+	if unfiltered(filters) {
 		return true
 	}
 	if slices.ContainsFunc(filters.GetOrchestrations(), func(filter *protos.OrchestrationFilter) bool {
@@ -278,7 +286,7 @@ func matchesOrchestrationFilter(filters *protos.WorkItemFilters, inst *instance)
 }
 
 func matchesActivityFilter(filters *protos.WorkItemFilters, req *protos.ActivityRequest) bool {
-	if filters == nil || len(filters.GetActivities()) == 0 {
+	if unfiltered(filters) {
 		return true
 	}
 	if slices.ContainsFunc(filters.GetActivities(), func(filter *protos.ActivityFilter) bool {
