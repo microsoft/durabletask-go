@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	azlog "github.com/Azure/azure-sdk-for-go/sdk/azcore/log"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/microsoft/durabletask-go/api"
@@ -368,6 +369,9 @@ func TestAzureBlobStoreRejectsDestinationEscapes(t *testing.T) {
 
 func TestAzureBlobStoreRedactsSASAfterRetries(t *testing.T) {
 	const endpoint = "https://account.blob.core.windows.net"
+	var logs strings.Builder
+	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
+	t.Cleanup(func() { azlog.SetListener(nil) })
 	for _, operation := range []string{"create", "upload", "download"} {
 		t.Run(operation, func(t *testing.T) {
 			recorder := &blobAccessRecorder{err: errors.New("transport failed")}
@@ -398,6 +402,30 @@ func TestAzureBlobStoreRedactsSASAfterRetries(t *testing.T) {
 				require.Equal(t, "configured", req.URL.Query().Get("sig"))
 			}
 		})
+	}
+	require.Contains(t, logs.String(), "transport failed")
+	require.NotContains(t, logs.String(), "configured")
+}
+
+func TestAzureBlobStorePreservesBodyOnlyErrorCodes(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net"
+	store, recorder := newAccessTestAzureBlobStore(t, blobAccessOptions(endpoint, "sas"))
+	for _, body := range []string{
+		`<Error><Code>BlobNotFound</Code><Message>sig=configured</Message></Error>`,
+		`{"error":{"code":"BlobNotFound","message":"sig=configured"}}`,
+		`{"odata.error":{"code":"BlobNotFound"}}`,
+		`{"code":"BlobNotFound"}`,
+	} {
+		recorder.respond = func(req *http.Request) *http.Response {
+			return &http.Response{
+				Request:    req,
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+		}
+		_, err := store.Resolve(t.Context(), endpoint+"/mycontainer/missing")
+		require.ErrorIs(t, err, api.ErrLargePayloadReference)
+		require.NotContains(t, err.Error(), "configured")
 	}
 }
 

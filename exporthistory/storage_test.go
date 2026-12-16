@@ -16,9 +16,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	azlog "github.com/Azure/azure-sdk-for-go/sdk/azcore/log"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
@@ -334,9 +336,15 @@ func TestAzureBlobHistoryStoreRedactsWrappedSASFailures(t *testing.T) {
 }
 
 func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
+	var logs strings.Builder
+	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
+	t.Cleanup(func() { azlog.SetListener(nil) })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
 		w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
+		w.Header().Set("x-ms-request-id", "test-request")
+		w.Header().Set("Retry-After", "15")
+		w.Header().Set("Location", r.URL.String())
 		http.Error(w, r.URL.String(), http.StatusForbidden)
 	}))
 	defer server.Close()
@@ -352,7 +360,33 @@ func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, responseErr.StatusCode)
 	require.Equal(t, "AuthorizationPermissionMismatch", responseErr.ErrorCode)
 	require.Empty(t, responseErr.RawResponse.Request.URL.RawQuery)
+	assert.Equal(t, "test-request", responseErr.RawResponse.Header.Get("x-ms-request-id"))
+	assert.Equal(t, "15", responseErr.RawResponse.Header.Get("Retry-After"))
+	require.Empty(t, responseErr.RawResponse.Header.Get("Location"))
 	require.NotContains(t, failure.FromError(err).String(), "synthetic")
+	require.Contains(t, logs.String(), "AuthorizationPermissionMismatch")
+	require.NotContains(t, logs.String(), "synthetic")
+}
+
+func TestAzureBlobHistoryStoreRedactsJoinedReaderErrors(t *testing.T) {
+	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+		ConnectionString: testConnectionString,
+		ContainerName:    "primary",
+	})
+	require.NoError(t, err)
+	store.createContainerHook = func(context.Context, string) error { return nil }
+	plain := &url.Error{Op: "Get", URL: "https://example.invalid/history", Err: context.Canceled}
+	signed := &url.Error{Op: "Get", URL: plain.URL + "?sig=synthetic", Err: context.DeadlineExceeded}
+	for _, joined := range []error{errors.Join(plain, signed), errors.Join(signed, plain)} {
+		err := store.Write(t.Context(), ExportObject{
+			Container: "primary",
+			Name:      "history.json",
+			Content:   iotest.ErrReader(fmt.Errorf("source failed: %w", joined)),
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotContains(t, failure.FromError(err).String(), "synthetic")
+	}
 }
 
 func TestAzureBlobHistoryStoreRejectsDisallowedContainers(t *testing.T) {

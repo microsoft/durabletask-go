@@ -139,12 +139,15 @@ func NewAzureBlobHistoryStore(options AzureBlobHistoryStoreOptions) (*AzureBlobH
 		return nil, &ValidationError{Message: "connection string and token credential cannot be combined"}
 	}
 
-	clientOptions := &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{
-		MaxRetries:    8,
-		RetryDelay:    250 * time.Millisecond,
-		MaxRetryDelay: 10 * time.Second,
-		TryTimeout:    2 * time.Minute,
-	}}}
+	clientOptions := &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{
+		PerRetryPolicies: []policy.Policy{bloberrors.RedactSAS{}},
+		Retry: policy.RetryOptions{
+			MaxRetries:    8,
+			RetryDelay:    250 * time.Millisecond,
+			MaxRetryDelay: 10 * time.Second,
+			TryTimeout:    2 * time.Minute,
+		},
+	}}
 	var (
 		client *azblob.Client
 		err    error

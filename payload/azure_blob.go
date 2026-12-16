@@ -127,6 +127,7 @@ func newAzureBlobClientOptions() *azblob.ClientOptions {
 		DisableCompression:    true,
 	}
 	return &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{
+		PerRetryPolicies: []policy.Policy{bloberrors.RedactSAS{}},
 		Retry: policy.RetryOptions{
 			MaxRetries:    8,
 			RetryDelay:    250 * time.Millisecond,
