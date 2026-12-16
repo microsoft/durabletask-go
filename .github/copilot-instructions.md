@@ -23,6 +23,7 @@ Rules for working in this repository. Each comes from a recurring review finding
 
 - `context.WithoutCancel` before a blocking open or handshake loses the caller's deadline. Keep cancellation through startup and detach only after success.
 - Accepted worker processing intentionally outlives intake cancellation. Shutdown and cleanup paths need their own bounded context.
+- `require` and `t.Fatal` end the test with `runtime.Goexit`, so deferred and `t.Cleanup` functions still run. Release locks, close release channels, and unblock handlers before you assert. Give cleanup that waits on a worker or server a bounded context, so a failing test fails instead of hanging.
 - Continuation tokens encode the last returned key, not an offset into a recomputed result set.
 - Don't change exported function signatures in stable packages. Callers that assign a function to a typed variable break even when call sites still compile. Preview packages such as `exporthistory` are exempt.
 - Keep decoding formats written by earlier releases, such as history and tags. Tag writers must keep the `__durabletask.context.encoding=1` marker (`internal/tagcodec`).
