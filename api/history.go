@@ -76,8 +76,8 @@ type HistoryQuery struct {
 	MaxEvents int
 	// MaxBytes bounds the approximate in-memory size of the buffered
 	// GetOrchestrationHistory result. StreamOrchestrationHistory applies it
-	// only to the events a pinned stream holds before its first
-	// ExecutionStarted event. Zero uses DefaultHistoryMaxBytes.
+	// only to the serialized size of the events a pinned stream holds before
+	// its first ExecutionStarted event. Zero uses DefaultHistoryMaxBytes.
 	MaxBytes int
 }
 

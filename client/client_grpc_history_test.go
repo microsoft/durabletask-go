@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/largepayload"
 	"github.com/microsoft/durabletask-go/internal/protos"
+	"github.com/microsoft/durabletask-go/payload"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -186,6 +188,94 @@ func TestTaskHubGrpcClientStreamHistoryExecutionIdentity(t *testing.T) {
 			require.Equal(t, test.delivered, delivered)
 		})
 	}
+}
+
+type countingResolver struct {
+	api.LargePayloadResolver
+	calls int
+}
+
+func (r *countingResolver) Resolve(ctx context.Context, token string) ([]byte, error) {
+	r.calls++
+	return r.LargePayloadResolver.Resolve(ctx, token)
+}
+
+// A pinned stream must reject another execution's ExecutionStarted before it
+// resolves that execution's payloads, so a missing or inaccessible payload
+// cannot mask the mismatch.
+func TestTaskHubGrpcClientStreamHistoryChecksExecutionBeforeHydration(t *testing.T) {
+	store := payload.NewMemoryStore()
+	options := &api.LargePayloadOptions{Store: store, Resolver: store, ThresholdBytes: 1, MaxPayloadBytes: 1024}
+	input, err := largepayload.Externalize(context.Background(), options, wrapperspb.String("other-execution-input"))
+	require.NoError(t, err)
+	started := historyStartedEvent("B")
+	started.GetExecutionStarted().Input = input
+	resolver := &countingResolver{LargePayloadResolver: store}
+	client := &TaskHubGrpcClient{
+		client: &historySchedulerClient{stream: &historyClientStream{chunks: []*protos.HistoryChunk{{
+			Events: []*protos.HistoryEvent{historyGenericEvent(1, "x"), started},
+		}}}},
+		logger:        api.DefaultLogger(),
+		converter:     api.DefaultDataConverter(),
+		largePayloads: &api.LargePayloadOptions{Resolver: resolver, ThresholdBytes: 1, MaxPayloadBytes: 1024},
+	}
+	delivered := 0
+	err = client.StreamOrchestrationHistory(context.Background(), "instance", api.HistoryQuery{ExecutionID: "A"},
+		func(*api.HistoryEvent) error {
+			delivered++
+			return nil
+		})
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+	require.Zero(t, resolver.calls)
+	require.Zero(t, delivered)
+}
+
+func TestTaskHubGrpcClientStreamHistoryHeldByteLimit(t *testing.T) {
+	large := strings.Repeat("x", 4096)
+	stream := func(events ...*protos.HistoryEvent) *TaskHubGrpcClient {
+		return &TaskHubGrpcClient{
+			client: &historySchedulerClient{stream: &historyClientStream{
+				chunks: []*protos.HistoryChunk{{Events: events}},
+			}},
+			logger:    api.DefaultLogger(),
+			converter: api.DefaultDataConverter(),
+		}
+	}
+	query := api.HistoryQuery{ExecutionID: "A", MaxBytes: 1024}
+	count := func(delivered *int) api.HistoryEventHandler {
+		return func(*api.HistoryEvent) error {
+			*delivered++
+			return nil
+		}
+	}
+
+	delivered := 0
+	err := stream(historyGenericEvent(1, large), historyStartedEvent("A")).
+		StreamOrchestrationHistory(context.Background(), "instance", query, count(&delivered))
+	require.ErrorIs(t, err, api.ErrHistoryLimitExceeded)
+	require.Zero(t, delivered)
+
+	delivered = 0
+	err = stream(historyGenericEvent(1, "small"), historyStartedEvent("A"), historyGenericEvent(2, large)).
+		StreamOrchestrationHistory(context.Background(), "instance", query, count(&delivered))
+	require.NoError(t, err)
+	require.Equal(t, 3, delivered)
+}
+
+// GetOrchestrationHistory validates limits and identity in event order, as it
+// did before pinned streams were checked.
+func TestTaskHubGrpcClientHistoryLimitPrecedesLaterMismatch(t *testing.T) {
+	client := &TaskHubGrpcClient{
+		client: &historySchedulerClient{stream: &historyClientStream{chunks: []*protos.HistoryChunk{{
+			Events: []*protos.HistoryEvent{historyGenericEvent(1, "x"), historyStartedEvent("B")},
+		}}}},
+		logger:    api.DefaultLogger(),
+		converter: api.DefaultDataConverter(),
+	}
+	_, err := client.GetOrchestrationHistory(context.Background(), "instance",
+		api.HistoryQuery{ExecutionID: "A", MaxEvents: 1})
+	require.ErrorIs(t, err, api.ErrHistoryLimitExceeded)
+	require.NotErrorIs(t, err, api.ErrHistoryExecutionMismatch)
 }
 
 func TestTaskHubGrpcClientHistoryLimitAndErrors(t *testing.T) {
