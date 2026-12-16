@@ -271,8 +271,10 @@ client reconstructs the typed error across the orchestration boundary and
   again later, its new execution is not exported. This also applies to an
   instance restarted just after it was exported; continuous export does not
   cover instance IDs reused behind the cursor. The .NET SDK instead fails the
-  page for such an instance. A page whose instances still fail is
-  attempted three times in total, waiting 1 minute before the second attempt and
+  page for such an instance. If an export still fails after its retries, the
+  page is retried up to three attempts in total. Each retry exports only the
+  instances that failed, and exported or skipped instances keep their outcome.
+  The page waits 1 minute before the second attempt and
   2 minutes before the third; the third attempt fails the page instead of
   waiting again.
 - **Delete cleanup is separate** from entity deletion and targets only the

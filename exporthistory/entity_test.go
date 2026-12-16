@@ -849,6 +849,7 @@ func TestEntityRejectsCorruptState(t *testing.T) {
 // TestEntityDeletesCorruptState keeps a job whose state cannot be decoded
 // deletable, recovering its orchestration ID when that field is still readable.
 func TestEntityDeletesCorruptState(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
 	t.Run("unparsable state", func(t *testing.T) {
 		harness := newEntityHarness(t, "job-1")
 		harness.state = wrapperspb.String("not json")
@@ -859,24 +860,37 @@ func TestEntityDeletesCorruptState(t *testing.T) {
 
 	t.Run("state with a mistyped field", func(t *testing.T) {
 		harness := newEntityHarness(t, "job-1")
-		harness.state = wrapperspb.String(`{"Status":"bogus","RunToken":"token","OrchestratorInstanceId":"ExportJob-job-1-token"}`)
+		harness.state = wrapperspb.String(`{"Status":"bogus","RunToken":"` + token +
+			`","OrchestratorInstanceId":"ExportJob-job-1-` + token + `"}`)
 		_, err := harness.tryCall(getOperation, nil)
 		require.Error(t, err)
 		result := harness.call(deleteOperation, nil)
-		assert.JSONEq(t, `"ExportJob-job-1-token"`, result)
+		assert.JSONEq(t, `"ExportJob-job-1-`+token+`"`, result)
 		assert.False(t, harness.hasState())
 	})
 
 	// An ID that is not this job's generation-specific ID could belong to an
 	// unrelated orchestration, so it must not be returned for cleanup.
-	for name, raw := range map[string]string{
-		"foreign ID":        `{"Status":"bogus","RunToken":"token","OrchestratorInstanceId":"customer-orchestration"}`,
-		"another job's ID":  `{"Status":"bogus","RunToken":"token","OrchestratorInstanceId":"ExportJob-job-2-token"}`,
-		"missing run token": `{"Status":"bogus","OrchestratorInstanceId":"ExportJob-job-1-"}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			harness := newEntityHarness(t, "job-1")
-			harness.state = wrapperspb.String(raw)
+	tests := []struct {
+		name, jobID, raw string
+	}{
+		{"foreign ID", "job-1",
+			`{"Status":"bogus","RunToken":"` + token + `","OrchestratorInstanceId":"customer-orchestration"}`},
+		{"another job's ID", "job-1",
+			`{"Status":"bogus","RunToken":"` + token + `","OrchestratorInstanceId":"ExportJob-job-2-` + token + `"}`},
+		{"missing run token", "job-1",
+			`{"Status":"bogus","OrchestratorInstanceId":"ExportJob-job-1-"}`},
+		{"malformed run token", "job-1",
+			`{"Status":"bogus","RunToken":"token","OrchestratorInstanceId":"ExportJob-job-1-token"}`},
+		// Job IDs may contain hyphens, so a token carrying a hyphenated
+		// prefix must not reach the overlapping job sales-west's orchestration.
+		{"overlapping job ID", "sales",
+			`{"Status":"bogus","RunToken":"west-` + token + `","OrchestratorInstanceId":"ExportJob-sales-west-` + token + `"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			harness := newEntityHarness(t, test.jobID)
+			harness.state = wrapperspb.String(test.raw)
 			result := harness.call(deleteOperation, nil)
 			assert.JSONEq(t, `""`, result)
 			assert.False(t, harness.hasState())

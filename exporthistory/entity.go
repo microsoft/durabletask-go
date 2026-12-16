@@ -145,7 +145,7 @@ func deleteExportJob(ctx *task.EntityContext) string {
 		RunToken               string `json:"RunToken"`
 	}
 	if err := json.Unmarshal([]byte(rawState), &captured); err == nil &&
-		captured.RunToken != "" &&
+		isRunToken(captured.RunToken) &&
 		captured.OrchestratorInstanceID == OrchestratorInstanceIDPrefix+ctx.ID.Key+"-"+captured.RunToken {
 		ctx.Logger().Warn("deleted an export job whose state cannot be read",
 			"jobId", ctx.ID.Key, "error", decodeErr)
@@ -154,6 +154,22 @@ func deleteExportJob(ctx *task.EntityContext) string {
 	ctx.Logger().Warn("deleted an export job whose state cannot be read; its orchestration is not cleaned up",
 		"jobId", ctx.ID.Key, "error", decodeErr)
 	return ""
+}
+
+// isRunToken reports whether token has the exact format [newRunToken] mints:
+// 32 lowercase hexadecimal characters. Job IDs may contain hyphens, so without
+// this check a corrupt token such as "west-<token>" on job "sales" would match
+// the orchestration ID of job "sales-west".
+func isRunToken(token string) bool {
+	if len(token) != 32 {
+		return false
+	}
+	for _, r := range token {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // newRunToken mints the fencing token of a new job generation.
