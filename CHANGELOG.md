@@ -107,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A gRPC worker no longer stops reading its work item stream when the backend delivers a work item for a kind whose concurrency slots are all busy. The item waits in the background for a slot, up to that kind's concurrency limit, while orchestration, activity, and entity work of other kinds keeps flowing. Previously, one over-capacity activity delayed every orchestration and entity work item behind it until an activity finished ([#218](https://github.com/microsoft/durabletask-go/issues/218)).
 - DTS workers now reconnect when abandonment cannot be confirmed, so a healthy intake stream cannot hold the delivery indefinitely. Other gRPC backends retain their existing behavior by default.
 - Graceful worker shutdown and run-context cancellation now preserve the intake stream until accepted work and acknowledgements drain, instead of releasing their server leases early. New dispatch is rejected after intake stop; deadline cancellation and genuine lease-loss handling remain unchanged.
 - Forced coroutine unloading no longer leaks durable actions or custom status from application defers: durable operations panic with `ErrTaskBlocked` before changing state. Normal-return defers remain awaitable across replay, and orchestration loggers suppress forced-unload output.

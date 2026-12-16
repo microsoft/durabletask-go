@@ -576,7 +576,12 @@ type grpcWorkerRun struct {
 	orchestrationSlots chan struct{}
 	activitySlots      chan struct{}
 	entitySlots        chan struct{}
-	pending            sync.WaitGroup
+	// Parking bounds, per kind, how many received work items may wait in the
+	// background for a slot while the receive loop keeps reading other kinds.
+	orchestrationParking chan struct{}
+	activityParking      chan struct{}
+	entityParking        chan struct{}
+	pending              sync.WaitGroup
 	retired            sync.WaitGroup
 	err                error
 }
@@ -1166,6 +1171,12 @@ func (w *TaskHubGrpcWorker) begin(ctx context.Context) (*grpcWorkerRun, *grpcWor
 		),
 		activitySlots: make(chan struct{}, w.options.maxConcurrentActivities),
 		entitySlots:   make(chan struct{}, w.options.maxConcurrentEntities),
+		orchestrationParking: make(
+			chan struct{},
+			w.options.maxConcurrentOrchestrations,
+		),
+		activityParking: make(chan struct{}, w.options.maxConcurrentActivities),
+		entityParking:   make(chan struct{}, w.options.maxConcurrentEntities),
 	}
 	w.run = run
 	w.lastErr = nil

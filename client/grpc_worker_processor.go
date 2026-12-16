@@ -196,7 +196,7 @@ func (w *TaskHubGrpcWorker) dispatchOrchestration(
 	completionToken string,
 	request *protos.OrchestratorRequest,
 ) error {
-	return w.dispatch(run, connection, run.orchestrationSlots,
+	return w.dispatch(run, connection, run.orchestrationSlots, run.orchestrationParking,
 		func(ctx context.Context) { w.abandonOrchestration(ctx, connection.client, completionToken) },
 		func(ctx context.Context) workItemSettlement {
 			return w.processOrchestration(ctx, connection.client, completionToken, request)
@@ -210,7 +210,7 @@ func (w *TaskHubGrpcWorker) dispatchActivity(
 	completionToken string,
 	request *protos.ActivityRequest,
 ) error {
-	return w.dispatch(run, connection, run.activitySlots,
+	return w.dispatch(run, connection, run.activitySlots, run.activityParking,
 		func(ctx context.Context) { w.abandonActivity(ctx, connection.client, completionToken) },
 		func(ctx context.Context) workItemSettlement {
 			return w.processActivity(ctx, connection.client, completionToken, request)
@@ -228,6 +228,7 @@ func (w *TaskHubGrpcWorker) dispatchEntity(
 		run,
 		connection,
 		run.entitySlots,
+		run.entityParking,
 		func(ctx context.Context) { w.abandonEntity(ctx, connection.client, completionToken) },
 		process,
 	)
@@ -237,30 +238,72 @@ func (w *TaskHubGrpcWorker) dispatchEntity(
 // the processing context, so a graceful drain can still complete in-flight work.
 // If intake is canceled before a slot is free, the work item is abandoned instead.
 // The receive path registers work before exposing it to dispatch.
+//
+// A backend can deliver more work items of one kind than the worker advertised.
+// When that kind has no free slot, the item waits for one in the background, up
+// to parking's capacity, so the receive loop keeps reading other kinds. Only
+// when parking is also full does dispatch block the receive loop.
 func (w *TaskHubGrpcWorker) dispatch(
+	run *grpcWorkerRun,
+	connection *grpcWorkerConnection,
+	slots chan struct{},
+	parking chan struct{},
+	abandon func(context.Context),
+	process func(context.Context) workItemSettlement,
+) error {
+	select {
+	case slots <- struct{}{}:
+		return w.startWorkItem(run, connection, slots, abandon, process)
+	default:
+	}
+	select {
+	case parking <- struct{}{}:
+		go func() {
+			err := w.awaitSlot(run, connection, slots, abandon)
+			<-parking
+			if err == nil {
+				_ = w.startWorkItem(run, connection, slots, abandon, process)
+			}
+		}()
+		return nil
+	default:
+	}
+	if err := w.awaitSlot(run, connection, slots, abandon); err != nil {
+		return err
+	}
+	return w.startWorkItem(run, connection, slots, abandon, process)
+}
+
+// awaitSlot waits for a concurrency slot. If recovery or intake cancellation
+// wins instead, it settles the registered work item and returns the cause.
+func (w *TaskHubGrpcWorker) awaitSlot(
+	run *grpcWorkerRun,
+	connection *grpcWorkerConnection,
+	slots chan struct{},
+	abandon func(context.Context),
+) error {
+	select {
+	case slots <- struct{}{}:
+		return nil
+	case <-connection.recoveryRequested:
+		connection.finishWorkItem(run)
+		return errSettlementRecovery
+	case <-run.intakeCtx.Done():
+		defer connection.finishWorkItem(run)
+		abandon(run.processingCtx)
+		return run.intakeCtx.Err()
+	}
+}
+
+// startWorkItem runs process for a work item that holds a slot. The checks
+// cover cancellation and recovery racing a free slot.
+func (w *TaskHubGrpcWorker) startWorkItem(
 	run *grpcWorkerRun,
 	connection *grpcWorkerConnection,
 	slots chan struct{},
 	abandon func(context.Context),
 	process func(context.Context) workItemSettlement,
 ) error {
-	select {
-	case slots <- struct{}{}:
-	default:
-		// Only register a waiter on the stop channels if admission blocks.
-		// The checks below also cover cancellation racing a free slot.
-		select {
-		case slots <- struct{}{}:
-		case <-connection.recoveryRequested:
-			connection.finishWorkItem(run)
-			return errSettlementRecovery
-		case <-run.intakeCtx.Done():
-			defer connection.finishWorkItem(run)
-			abandon(run.processingCtx)
-			return run.intakeCtx.Err()
-		}
-	}
-
 	if err := run.intakeCtx.Err(); err != nil {
 		<-slots
 		defer connection.finishWorkItem(run)
