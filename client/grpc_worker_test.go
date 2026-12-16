@@ -1688,6 +1688,36 @@ func TestTaskHubGrpcWorkerAbandonsInvalidV2EntityWithBoundedRetry(t *testing.T) 
 	require.NoError(t, worker.Shutdown(context.Background()))
 }
 
+// A worker with an unrestricted kind sends no filters (issue #219), so a
+// backend can redeliver a filtered entity at once. Abandoning must be delayed
+// like orchestrations and activities, or the worker spins.
+func TestTaskHubGrpcWorkerDelaysAbandoningFilteredEntity(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	stream := newFakeWorkItemStream(1)
+	client := &fakeSchedulerClient{stream: stream}
+	worker := newFakeWorker(t, client,
+		WithWorkerReconnectBackoff(delay, delay),
+		WithWorkItemFilters(&WorkItemFilters{RejectAllEntities: true}))
+	stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
+		Request: &protos.WorkItem_EntityRequestV2{EntityRequestV2: &protos.EntityRequest{
+			InstanceId: "@counter@key",
+		}},
+		CompletionToken: "entity-token",
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	started := time.Now()
+	require.NoError(t, worker.Start(ctx))
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return client.entityAbandonAttempts == 1
+	}, 5*time.Second, time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(started), delay)
+	cancel()
+	require.NoError(t, worker.Shutdown(context.Background()))
+}
+
 func TestTaskHubGrpcWorkerRejectsMismatchedTaskVersion(t *testing.T) {
 	stream := newFakeWorkItemStream(1)
 	client := &fakeSchedulerClient{stream: stream}
