@@ -518,7 +518,7 @@ func TestFailedSignalBatchNotifiesWorkItemStreams(t *testing.T) {
 
 func TestFailedEntityBatchReportsDroppedSignals(t *testing.T) {
 	var reported []string
-	s := NewServer(WithDroppedSignalReporter(func(message string) { reported = append(reported, message) }))
+	s := NewServer(WithWarningReporter(func(message string) { reported = append(reported, message) }))
 	defer s.Close()
 	s.mu.Lock()
 	signal := signalEvent("add")
@@ -537,9 +537,9 @@ func TestFailedEntityBatchReportsDroppedSignals(t *testing.T) {
 	assert.Contains(t, reported[0], `operation "add" on entity "@counter@a": boom`)
 }
 
-func TestEntityStartOfRunningOrchestrationIsLogged(t *testing.T) {
-	var logs bytes.Buffer
-	s := NewServer(WithLogger(api.NewSlogLogger(slog.New(slog.NewTextHandler(&logs, nil)))))
+func TestEntityStartOfRunningOrchestrationIsReported(t *testing.T) {
+	var reported []string
+	s := NewServer(WithWarningReporter(func(message string) { reported = append(reported, message) }))
 	defer s.Close()
 	s.mu.Lock()
 	existing := s.newInstanceLocked("existing", "orchestrator", nil, nil, nil, nil, nil, nil)
@@ -560,9 +560,8 @@ func TestEntityStartOfRunningOrchestrationIsLogged(t *testing.T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	assert.Same(t, existing, s.instances["existing"], "the running instance isn't replaced")
-	log := logs.String()
-	assert.Contains(t, log, "level=WARN")
-	assert.Contains(t, log, `skipped orchestration \"other\" started by entity \"@counter@a\": instance \"existing\" is already`)
+	require.Len(t, reported, 1, "the skipped start reaches the warning reporter without a logger")
+	assert.Contains(t, reported[0], `skipped orchestration "other" started by entity "@counter@a": instance "existing" is already`)
 }
 
 func TestQueryEntitiesResumesAfterLastReturnedEntity(t *testing.T) {

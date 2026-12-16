@@ -521,6 +521,34 @@ func TestDroppedEntitySignalIsLogged(t *testing.T) {
 	waitForBlob(t, host, id, "small")
 }
 
+func TestSkippedEntityStartedOrchestrationIsReportedInTestLog(t *testing.T) {
+	recorder := &logRecorder{TB: t}
+	r := task.NewTaskRegistry()
+	require.NoError(t, r.AddOrchestratorN("Waiter", func(ctx *task.OrchestrationContext) (any, error) {
+		return nil, ctx.WaitForSingleEvent("Continue", time.Minute).Await(nil)
+	}))
+	require.NoError(t, r.AddEntityN("starter", func(ctx *task.EntityContext) (any, error) {
+		return nil, ctx.StartNewOrchestration("Waiter", task.WithEntityStartOrchestrationInstanceID("busy"))
+	}))
+	host := durabletasktest.New(recorder, r)
+	c := host.Client()
+	ctx := testContext(t)
+
+	id, err := c.ScheduleNewOrchestration(ctx, "Waiter", api.WithInstanceID("busy"))
+	require.NoError(t, err)
+	_, err = c.WaitForOrchestrationStart(ctx, id)
+	require.NoError(t, err)
+
+	require.NoError(t, c.SignalEntity(ctx, api.NewEntityID("starter", "a"), "start"))
+	require.Eventually(t, func() bool {
+		return strings.Contains(recorder.logs.String(), `skipped orchestration "Waiter" started by entity "@starter@a": instance "busy" is already`)
+	}, 10*time.Second, 10*time.Millisecond, "New reports the skipped start in the test log without WithLogger")
+
+	require.NoError(t, c.RaiseEvent(ctx, id, "Continue"))
+	_, err = c.WaitForOrchestrationCompletion(ctx, id)
+	require.NoError(t, err)
+}
+
 func TestOversizedEntityBatchResultFailsCalls(t *testing.T) {
 	var executions atomic.Int32
 	r := task.NewTaskRegistry()
