@@ -189,15 +189,20 @@ still exceeds the bound fails the orchestration once with
 the orchestration holds. If those unlocks don't all fit in the bound, the
 worker sends the ones that fit and logs an error; run `CleanEntityStorage` to
 release the rest. The Go worker can't rewind an orchestration whose locks it
-released this way. An oversized activity result fails the activity once
+released this way, and a rewind whose replacement history doesn't fit fails
+without releasing locks. An oversized activity result fails the activity once
 with the non-retriable `ActivityResponseTooLarge`. An oversized entity batch
-result isn't applied: the entity state is unchanged, its calls fail with the
-non-retriable `EntityResultTooLarge`, and its signals are dropped with an error
-log. If the entity's state and the routing of its operations alone exceed the
-bound, no result for the batch can fit; the worker logs an error and the batch
-runs again. The fallback sends the unchanged state exactly as the worker
-received it and doesn't externalize it again, so inline state larger than the
-bound has the same limit even when large-payload storage is configured. Without these checks DTS would reject the completion and the work item
+result isn't applied: the entity state is unchanged and its signals are dropped
+with an error log. Each call that the entity failed keeps its own failure,
+including its retryability, when those failures fit in the bound; every other
+call fails with the non-retriable `EntityResultTooLarge`. If the failures don't
+fit, every call fails with `EntityResultTooLarge`, without the message or
+timings. If inline state is still too large, the worker stores it with the
+configured large-payload store. If the entity's state and the routing of its
+operations still exceed the bound, no result for the batch can fit: the worker
+logs an error and sends the result anyway. It may still succeed if the
+transport limit is higher than the bound; if the send is rejected, the batch
+runs again. Without these checks DTS would reject the completion and the work item
 would run again indefinitely. The legacy
 `isPartial`/`chunkIndex` response fields are deprecated; the Go worker does not
 use them because validation against the current DTS emulator did not provide a

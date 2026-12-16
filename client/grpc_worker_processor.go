@@ -399,7 +399,12 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 		return w.abandonOrchestration(ctx, client, completionToken)
 	}
 
-	response, droppedUnlocks := failOversizedOrchestratorResponse(response, w.options.maxOrchestratorCompletionBytes, pastEvents, request.NewEvents)
+	unlockHistory := [][]*protos.HistoryEvent{pastEvents, request.NewEvents}
+	if isRewindResponse(response) {
+		// A rejected rewind must complete with exactly one failure action.
+		unlockHistory = nil
+	}
+	response, droppedUnlocks := failOversizedOrchestratorResponse(response, w.options.maxOrchestratorCompletionBytes, unlockHistory...)
 	if droppedUnlocks > 0 {
 		w.logger.Errorf(
 			"%s: %d entity unlocks don't fit in the orchestration failure and weren't sent; run CleanEntityStorage to release those entities",
@@ -529,16 +534,18 @@ func entityUnlocksForFailure(
 	actionID int32,
 	history ...[]*protos.HistoryEvent,
 ) []*protos.OrchestratorAction {
-	// held maps each locked entity to its critical section; order records the
-	// entities in the order they were locked, possibly with stale duplicates.
+	// held maps each locked entity to its critical section. order records each
+	// lock in the order it was requested; entries from an earlier critical
+	// section no longer match held and are skipped.
+	type orderedLock struct{ entity, criticalSectionID string }
 	held := make(map[string]string)
-	var order []string
+	var order []orderedLock
 	for _, events := range history {
 		for _, event := range events {
 			if requested := event.GetEntityLockRequested(); requested != nil {
 				for _, entity := range requested.GetLockSet() {
 					held[entity] = requested.GetCriticalSectionId()
-					order = append(order, entity)
+					order = append(order, orderedLock{entity, requested.GetCriticalSectionId()})
 				}
 			} else if unlocked := event.GetEntityUnlockSent(); unlocked != nil {
 				delete(held, unlocked.GetTargetInstanceId().GetValue())
@@ -552,20 +559,26 @@ func entityUnlocksForFailure(
 			delete(held, unlocked.GetTargetInstanceId().GetValue())
 		}
 	}
-	for _, entity := range order {
-		criticalSectionID, ok := held[entity]
-		if !ok {
+	for _, lock := range order {
+		if criticalSectionID, ok := held[lock.entity]; !ok || criticalSectionID != lock.criticalSectionID {
 			continue
 		}
-		delete(held, entity)
+		delete(held, lock.entity)
 		actions = append(actions, helpers.NewEntityUnlockSentAction(
 			actionID,
-			criticalSectionID,
+			lock.criticalSectionID,
 			response.GetInstanceId(),
-			entity,
+			lock.entity,
 		))
 	}
 	return actions
+}
+
+// isRewindResponse reports whether response answers a rewind request.
+func isRewindResponse(response *protos.OrchestratorResponse) bool {
+	return slices.ContainsFunc(response.GetActions(), func(action *protos.OrchestratorAction) bool {
+		return action.GetRewindOrchestration() != nil
+	})
 }
 
 func populateOrchestratorActionTraceContexts(
@@ -891,24 +904,36 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 			len(operationInfos),
 		)
 		executed := result.GetResults()
-		result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, executed, failure, entityEndedAt)
-		if proto.Size(result) > w.options.maxOrchestratorCompletionBytes {
+		state := request.GetEntityState()
+		compact := &protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}
+		maxBytes := w.options.maxOrchestratorCompletionBytes
+		result = failEntityOperations(completionToken, state, operationInfos, executed, failure, entityEndedAt)
+		if proto.Size(result) > maxBytes {
 			// The operations' own failures, or the diagnostic repeated for each
 			// operation, may be what doesn't fit; the log above keeps the message.
-			compact := &protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}
-			result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, nil, compact, entityEndedAt)
+			result = failEntityOperations(completionToken, state, operationInfos, nil, compact, entityEndedAt)
 		}
-		if proto.Size(result) > w.options.maxOrchestratorCompletionBytes {
+		if proto.Size(result) > maxBytes {
 			// The per-operation timestamps are optional.
-			result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, nil,
-				&protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}, time.Time{})
+			result = failEntityOperations(completionToken, state, operationInfos, nil, compact, time.Time{})
 		}
-		if size := proto.Size(result); size > w.options.maxOrchestratorCompletionBytes {
-			// The original state is sent as received, not externalized again;
-			// see the DTS README.
+		if proto.Size(result) > maxBytes && w.options.largePayloads != nil {
+			// The unchanged state may have arrived inline. Store it only now,
+			// when the send is otherwise known to fail. References are kept.
+			externalized, err := largepayload.Externalize(ctx, w.options.largePayloads, state)
+			if err != nil {
+				w.logger.Errorf("%s: failed to externalize the unchanged entity state for the failed batch: %v", request.GetInstanceId(), err)
+				if entityProcessingCanceled(ctx, err) {
+					return w.abandonEntity(ctx, client, completionToken)
+				}
+			} else {
+				result = failEntityOperations(completionToken, externalized, operationInfos, nil, compact, time.Time{})
+			}
+		}
+		if size := proto.Size(result); size > maxBytes {
 			w.logger.Errorf(
 				"%s: the entity's state and the routing of its %d operations alone take %d bytes, more than the %d-byte worker completion bound; the batch can't be settled",
-				request.GetInstanceId(), len(operationInfos), size, w.options.maxOrchestratorCompletionBytes,
+				request.GetInstanceId(), len(operationInfos), size, maxBytes,
 			)
 		}
 	}

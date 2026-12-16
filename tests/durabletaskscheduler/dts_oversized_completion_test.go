@@ -67,6 +67,8 @@ func TestDTSEmulatorOversizedEntityResultFailsCallsWithoutApplyingBatch(t *testi
 				return nil, err
 			}
 			return strings.Repeat("x", oversizedResultBytes), nil
+		case "increment":
+			return nil, ctx.SetState(count + 1)
 		case "count":
 			return count, nil
 		default:
@@ -75,6 +77,10 @@ func TestDTSEmulatorOversizedEntityResultFailsCallsWithoutApplyingBatch(t *testi
 	}))
 	entityID := api.NewEntityID("oversizedresult", uuid.NewString())
 	require.NoError(t, registry.AddOrchestratorN("DTSOversizedEntityCaller", func(ctx *task.OrchestrationContext) (any, error) {
+		// A nonzero count tells a preserved state apart from a deleted one.
+		if err := ctx.CallEntity(entityID, "increment").Await(nil); err != nil {
+			return nil, err
+		}
 		err := ctx.CallEntity(entityID, "big").Await(nil)
 		var failed *task.EntityOperationFailedError
 		if !errors.As(err, &failed) {
@@ -99,7 +105,7 @@ func TestDTSEmulatorOversizedEntityResultFailsCallsWithoutApplyingBatch(t *testi
 	metadata, err := client.WaitForOrchestrationCompletion(ctx, id, api.WithFetchPayloads(true))
 	require.NoError(t, err)
 	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus, "%+v", metadata.FailureDetails)
-	require.Equal(t, "0", metadata.SerializedOutput, "the failed batch must not change the entity state")
+	require.Equal(t, "1", metadata.SerializedOutput, "the failed batch must not change the entity state")
 	require.Equal(t, int32(1), bigExecutions.Load())
 }
 
@@ -152,6 +158,12 @@ func TestDTSEmulatorOversizedResponseReleasesHeldEntityLocks(t *testing.T) {
 	require.Equal(t, api.ErrorTypeOrchestratorResponseTooLarge, holder.FailureDetails.ErrorType)
 	history := fetchHistory(t, ctx, client, holderID, "")
 	require.Equal(t, len(entities), countEvents(history, api.HistoryEventEntityUnlockSent))
+	for _, event := range history {
+		if event.Type == api.HistoryEventEntityUnlockSent {
+			// The rewind guard relies on synthesized unlocks having negative IDs.
+			require.Negative(t, event.EventID)
+		}
+	}
 
 	probeID, err := client.ScheduleNewOrchestration(ctx, "DTSOversizedLockProbe",
 		api.WithInstanceID(uniqueInstanceID("go-oversized-lock-probe")))

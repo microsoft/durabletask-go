@@ -79,6 +79,10 @@ func TestWorkerRewindOversizedHistoryFailsExplicitly(t *testing.T) {
 		InstanceId: "instance",
 		PastEvents: []*protos.HistoryEvent{
 			helpers.NewExecutionStartedEvent("workflow", "instance", nil, nil, nil, nil),
+			// An outstanding lock must not add unlocks to the rejected rewind.
+			{EventId: 0, EventType: &protos.HistoryEvent_EntityLockRequested{EntityLockRequested: &protos.EntityLockRequestedEvent{
+				CriticalSectionId: "section", LockSet: []string{"@e@a"},
+			}}},
 			{EventType: &protos.HistoryEvent_GenericEvent{GenericEvent: &protos.GenericEvent{
 				Data: wrapperspb.String(strings.Repeat("x", 2*minOrchestratorCompletionBytes)),
 			}}},
@@ -91,6 +95,7 @@ func TestWorkerRewindOversizedHistoryFailsExplicitly(t *testing.T) {
 			{EventType: &protos.HistoryEvent_ExecutionRewound{ExecutionRewound: &protos.ExecutionRewoundEvent{}}},
 		},
 	})
+	require.Zero(t, client.orchestrationAbandons)
 	require.Len(t, client.orchestrationCompletions, 1)
 	response := client.orchestrationCompletions[0]
 	require.Len(t, response.Actions, 1)

@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -1356,6 +1357,7 @@ func TestTaskHubGrpcWorkerBoundsOversizedEntityResultFailure(t *testing.T) {
 	require.LessOrEqual(t, proto.Size(completion), maxBytes)
 	require.Nil(t, completion.FailureDetails)
 	require.Same(t, state, completion.EntityState, "the original state is kept")
+	requireRoutedEntityFailures(t, request, state, completion)
 	require.Len(t, completion.Results, 4)
 	require.Len(t, completion.OperationInfos, 4)
 	for _, result := range completion.Results {
@@ -1394,7 +1396,7 @@ func TestTaskHubGrpcWorkerOmitsRepeatedDiagnosticFromCompactEntityFailure(t *tes
 	require.Len(t, client.entityCompletions, 1)
 	completion := client.entityCompletions[0]
 	require.LessOrEqual(t, proto.Size(completion), maxBytes)
-	require.Len(t, completion.Results, operations)
+	requireRoutedEntityFailures(t, request, request.EntityState, completion)
 	for _, result := range completion.Results {
 		details := result.GetFailure().GetFailureDetails()
 		require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), details.GetErrorType())
@@ -1432,11 +1434,132 @@ func TestTaskHubGrpcWorkerOmitsTimestampsFromCompactEntityFailure(t *testing.T) 
 	require.Len(t, client.entityCompletions, 1)
 	completion := client.entityCompletions[0]
 	require.LessOrEqual(t, proto.Size(completion), maxBytes)
-	require.Len(t, completion.Results, operations)
+	requireRoutedEntityFailures(t, request, request.EntityState, completion)
 	for _, result := range completion.Results {
 		require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), result.GetFailure().GetFailureDetails().GetErrorType())
 		require.Nil(t, result.GetFailure().GetStartTimeUtc())
 	}
+}
+
+// newOversizedEntityBatch returns a signal request with the given number of
+// operations and inline state, and an executor whose result replaces the state
+// with one too large for maxBytes.
+func newOversizedEntityBatch(operations, stateBytes, maxBytes int) (*protos.EntityRequest, *recordingExecutor) {
+	request := newFakeEntitySignalRequest("first", nil)
+	request.EntityState = wrapperspb.String(strings.Repeat("s", stateBytes))
+	for range operations - 1 {
+		request.OperationRequests = append(request.OperationRequests, newFakeEntitySignalRequest("next", nil).OperationRequests...)
+	}
+	return request, &recordingExecutor{
+		executeEntity: func(_ context.Context, batch *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
+			results := make([]*protos.OperationResult, len(batch.Operations))
+			for i := range results {
+				results[i] = &protos.OperationResult{ResultType: &protos.OperationResult_Success{
+					Success: &protos.OperationResultSuccess{},
+				}}
+			}
+			return &protos.EntityBatchResult{EntityState: wrapperspb.String(strings.Repeat("n", maxBytes)), Results: results}, nil
+		},
+	}
+}
+
+// requireRoutedEntityFailures checks that a failed batch keeps state and
+// routes one failure to each of the request's operations, in order.
+func requireRoutedEntityFailures(t *testing.T, request *protos.EntityRequest, state *wrapperspb.StringValue, completion *protos.EntityBatchResult) {
+	t.Helper()
+	require.True(t, proto.Equal(state, completion.EntityState), "the batch must keep the entity's original state")
+	require.Len(t, completion.Results, len(request.OperationRequests))
+	require.Len(t, completion.OperationInfos, len(request.OperationRequests))
+	for i, operation := range request.OperationRequests {
+		require.Equal(t, operation.GetEntityOperationSignaled().GetRequestId(), completion.OperationInfos[i].GetRequestId())
+		require.NotNil(t, completion.Results[i].GetFailure())
+	}
+}
+
+func TestTaskHubGrpcWorkerExternalizesUnchangedStateForCompactEntityFailure(t *testing.T) {
+	const (
+		maxBytes   = 64 * 1024
+		operations = 3
+	)
+	store := payload.NewMemoryStore()
+	options := &api.LargePayloadOptions{Store: store, Resolver: store, ThresholdBytes: 32 * 1024, MaxPayloadBytes: 1 << 20}
+	inline := strings.Repeat("s", 80*1024)
+	reference, err := largepayload.Externalize(context.Background(), options, wrapperspb.String(inline))
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name  string
+		state *wrapperspb.StringValue
+	}{
+		{"inline state", wrapperspb.String(inline)},
+		{"externalized state", reference},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := new(fakeSchedulerClient)
+			worker := newFakeWorker(t, client, WithMaxOrchestratorCompletionBytes(maxBytes), WithWorkerLargePayloads(options))
+			request, _ := newOversizedEntityBatch(operations, 0, maxBytes)
+			request.EntityState = test.state
+			// Failure details are never externalized, so they force the fallback.
+			worker.executor = &recordingExecutor{
+				executeEntity: func(_ context.Context, batch *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
+					results := make([]*protos.OperationResult, len(batch.Operations))
+					for i := range results {
+						results[i] = &protos.OperationResult{ResultType: &protos.OperationResult_Failure{
+							Failure: &protos.OperationResultFailure{FailureDetails: &protos.TaskFailureDetails{
+								ErrorMessage: strings.Repeat("e", maxBytes),
+							}},
+						}}
+					}
+					return &protos.EntityBatchResult{EntityState: batch.EntityState, Results: results}, nil
+				},
+			}
+
+			worker.processEntityV2(context.Background(), client, "entity-token", request)
+
+			require.Len(t, client.entityCompletions, 1)
+			require.Zero(t, client.entityAbandonAttempts)
+			completion := client.entityCompletions[0]
+			require.LessOrEqual(t, proto.Size(completion), maxBytes)
+			require.Len(t, completion.Results, operations)
+			hydrated, err := largepayload.Hydrate(context.Background(), options, completion.EntityState)
+			require.NoError(t, err)
+			require.Equal(t, inline, hydrated.GetValue(), "the original state is kept")
+			for _, result := range completion.Results {
+				require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), result.GetFailure().GetFailureDetails().GetErrorType())
+			}
+		})
+	}
+}
+
+func TestTaskHubGrpcWorkerKeepsFittingOperationFailuresInOversizedEntityBatch(t *testing.T) {
+	const maxBytes = 64 * 1024
+	client := new(fakeSchedulerClient)
+	worker := newFakeWorker(t, client, WithMaxOrchestratorCompletionBytes(maxBytes))
+	request := newFakeEntitySignalRequest("fails", nil)
+	request.OperationRequests = append(request.OperationRequests, newFakeEntitySignalRequest("big", nil).OperationRequests...)
+	applicationFailure := &protos.TaskFailureDetails{ErrorType: "AppError", ErrorMessage: "retry me"}
+	worker.executor = &recordingExecutor{
+		executeEntity: func(context.Context, *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
+			return &protos.EntityBatchResult{Results: []*protos.OperationResult{
+				{ResultType: &protos.OperationResult_Failure{Failure: &protos.OperationResultFailure{FailureDetails: applicationFailure}}},
+				{ResultType: &protos.OperationResult_Success{Success: &protos.OperationResultSuccess{
+					Result: wrapperspb.String(strings.Repeat("x", maxBytes)),
+				}}},
+			}}, nil
+		},
+	}
+
+	worker.processEntityV2(context.Background(), client, "entity-token", request)
+
+	require.Len(t, client.entityCompletions, 1)
+	completion := client.entityCompletions[0]
+	requireRoutedEntityFailures(t, request, nil, completion)
+	kept := completion.Results[0].GetFailure().GetFailureDetails()
+	require.Equal(t, "AppError", kept.GetErrorType())
+	require.False(t, kept.GetIsNonRetriable(), "a failure that fits keeps its own retryability")
+	tooLarge := completion.Results[1].GetFailure().GetFailureDetails()
+	require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), tooLarge.GetErrorType())
+	require.True(t, tooLarge.GetIsNonRetriable())
 }
 
 func TestTaskHubGrpcWorkerCompletesEntityFrameworkFailure(t *testing.T) {
@@ -2040,11 +2163,45 @@ func TestFailOversizedOrchestratorResponseBoundsUnlocks(t *testing.T) {
 	bounded, dropped := failOversizedOrchestratorResponse(response, maxBytes, []*protos.HistoryEvent{lockRequested})
 	require.LessOrEqual(t, proto.Size(bounded), maxBytes)
 	require.Positive(t, dropped)
+	require.Greater(t, len(bounded.Actions), 1, "unlocks that fit are kept")
 	require.Equal(t, entities, len(bounded.Actions)-1+dropped)
 	for i, action := range bounded.Actions[:len(bounded.Actions)-1] {
 		require.Equal(t, lockSet[i], action.GetSendEntityMessage().GetEntityUnlockSent().GetTargetInstanceId().GetValue())
 	}
 	require.NotNil(t, bounded.Actions[len(bounded.Actions)-1].GetCompleteOrchestration())
+}
+
+func TestFailOversizedOrchestratorResponseReleasesHeldLockBeforeReacquiredOne(t *testing.T) {
+	lockEvent := func(id int32, section string, entities ...string) *protos.HistoryEvent {
+		return &protos.HistoryEvent{EventId: id, EventType: &protos.HistoryEvent_EntityLockRequested{
+			EntityLockRequested: &protos.EntityLockRequestedEvent{CriticalSectionId: section, LockSet: entities},
+		}}
+	}
+	history := []*protos.HistoryEvent{
+		lockEvent(1, "first", "@e@b"),
+		{EventId: 2, EventType: &protos.HistoryEvent_EntityUnlockSent{EntityUnlockSent: &protos.EntityUnlockSentEvent{
+			CriticalSectionId: "first", TargetInstanceId: wrapperspb.String("@e@b"),
+		}}},
+		// Acquisition holds A and is blocked at B.
+		lockEvent(3, "second", "@e@a", "@e@b"),
+	}
+	response := &protos.OrchestratorResponse{
+		InstanceId: "instance",
+		Actions: []*protos.OrchestratorAction{
+			helpers.NewScheduleTaskAction(4, "big", wrapperspb.String(strings.Repeat("x", 4096))),
+		},
+	}
+	unlock := helpers.NewEntityUnlockSentAction(-1, "second", "instance", "@e@a")
+	withoutUnlocks, _ := failOrchestratorResponse(response, &protos.TaskFailureDetails{ErrorType: "x"}, 0)
+	// Room for the failure and exactly one unlock.
+	maxBytes := proto.Size(withoutUnlocks) + protowire.SizeTag(orchestratorResponseActionsField) + protowire.SizeBytes(proto.Size(unlock))
+
+	bounded, dropped := failOrchestratorResponse(response, &protos.TaskFailureDetails{ErrorType: "x"}, maxBytes, history)
+	require.Equal(t, 1, dropped)
+	require.Len(t, bounded.Actions, 2)
+	kept := bounded.Actions[0].GetSendEntityMessage().GetEntityUnlockSent()
+	require.Equal(t, "@e@a", kept.GetTargetInstanceId().GetValue())
+	require.Equal(t, "second", kept.GetCriticalSectionId())
 }
 
 func TestFailOversizedOrchestratorResponseIdentifiesOversizedAction(t *testing.T) {
