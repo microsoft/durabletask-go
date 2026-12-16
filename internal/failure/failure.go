@@ -134,12 +134,13 @@ func fromError(
 	if errors.As(err, &marker) {
 		result.IsNonRetriable = marker.NonRetriable()
 	}
+	replacedKeys := make(map[string]bool)
 	var propertiesProvider api.DurableTaskErrorPropertiesProvider
 	if errors.As(err, &propertiesProvider) {
-		addProperties(result, propertiesProvider.DurableTaskErrorProperties(), budget)
+		addPropertiesTracked(result, propertiesProvider.DurableTaskErrorProperties(), budget, replacedKeys)
 	}
 	if provider != nil {
-		addProperties(result, provider.ErrorProperties(err), budget)
+		addPropertiesTracked(result, provider.ErrorProperties(err), budget, replacedKeys)
 	}
 	if depth+1 >= api.MaxFailureDetailsDepth {
 		return result
@@ -220,6 +221,17 @@ func addProperties(
 	properties map[string]any,
 	budget *propertyBudget,
 ) {
+	addPropertiesTracked(details, properties, budget, make(map[string]bool))
+}
+
+// addPropertiesTracked records in replacedKeys the keys whose value came from a key with invalid
+// UTF-8, so a later call with the valid spelling flags the dropped value in either call order.
+func addPropertiesTracked(
+	details *protos.TaskFailureDetails,
+	properties map[string]any,
+	budget *propertyBudget,
+	replacedKeys map[string]bool,
+) {
 	if len(properties) == 0 {
 		return
 	}
@@ -236,9 +248,11 @@ func addProperties(
 			truncated = true
 			continue
 		}
-		value := valueToProto(properties[rawKey], 0, &truncated)
+		converter := &propertyConverter{remaining: maxPropertyValueBytes - len(key)}
+		value := converter.convert(properties[rawKey], 0)
+		truncated = truncated || converter.dropped
 		size := len(key) + proto.Size(value)
-		if size > maxPropertyValueBytes {
+		if converter.remaining < 0 || size > maxPropertyValueBytes {
 			value = structpb.NewStringValue("<property value truncated>")
 			size = len(key) + proto.Size(value)
 			truncated = true
@@ -259,6 +273,11 @@ func addProperties(
 		if details.Properties == nil {
 			details.Properties = make(map[string]*structpb.Value)
 		}
+		if exists && replacedKeys[key] {
+			// A valid key replaces a value whose key had invalid UTF-8; that value is dropped.
+			truncated = true
+		}
+		replacedKeys[key] = key != rawKey
 		details.Properties[key] = value
 		budget.count += countDelta
 		budget.bytes = budget.bytes - oldSize + size
@@ -300,80 +319,115 @@ func failureDetailsProperty(details *protos.TaskFailureDetails, depth int) map[s
 	return result
 }
 
-func valueToProto(value any, depth int, dropped *bool) *structpb.Value {
+// propertyConverter converts a property value within a byte budget. remaining is reduced by a
+// lower bound on each node's encoded size, so once it goes negative the value cannot fit and
+// conversion stops; callers then substitute the truncation placeholder.
+type propertyConverter struct {
+	remaining int
+	dropped   bool
+}
+
+func (c *propertyConverter) exhausted() bool {
+	return c.remaining < 0
+}
+
+func (c *propertyConverter) charge(bytes int) {
+	c.remaining -= bytes
+}
+
+func (c *propertyConverter) convert(value any, depth int) *structpb.Value {
+	if c.exhausted() {
+		return structpb.NewNullValue()
+	}
 	if depth >= 16 {
-		return stringValue("<property nesting truncated>")
+		return c.string("<property nesting truncated>")
 	}
 	reflected := reflect.ValueOf(value)
 	for reflected.IsValid() && (reflected.Kind() == reflect.Interface || reflected.Kind() == reflect.Pointer) {
 		if reflected.IsNil() {
+			c.charge(1)
 			return structpb.NewNullValue()
 		}
 		reflected = reflected.Elem()
 	}
 	switch typed := value.(type) {
 	case nil:
+		c.charge(1)
 		return structpb.NewNullValue()
 	case bool:
+		c.charge(1)
 		return structpb.NewBoolValue(typed)
 	case string:
-		return stringValue(typed)
+		return c.string(typed)
 	case time.Time:
-		return stringValue("dt:" + typed.Format(time.RFC3339Nano))
+		return c.string("dt:" + typed.Format(time.RFC3339Nano))
 	case fmt.Stringer:
-		return stringValue(typed.String())
+		return c.string(typed.String())
 	}
 
 	if !reflected.IsValid() {
+		c.charge(1)
 		return structpb.NewNullValue()
 	}
 	switch reflected.Kind() {
 	case reflect.Bool:
+		c.charge(1)
 		return structpb.NewBoolValue(reflected.Bool())
 	case reflect.String:
-		return stringValue(reflected.String())
+		return c.string(reflected.String())
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		c.charge(1)
 		return structpb.NewNumberValue(float64(reflected.Int()))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		c.charge(1)
 		return structpb.NewNumberValue(float64(reflected.Uint()))
 	case reflect.Float32, reflect.Float64:
 		number := reflected.Float()
 		if math.IsNaN(number) || math.IsInf(number, 0) {
-			return stringValue(fmt.Sprint(number))
+			return c.string(fmt.Sprint(number))
 		}
+		c.charge(1)
 		return structpb.NewNumberValue(number)
 	case reflect.Map:
 		if reflected.Type().Key().Kind() != reflect.String {
-			return stringValue(fmt.Sprint(value))
+			return c.string(fmt.Sprint(value))
 		}
 		keys := make([]string, 0, reflected.Len())
 		for _, key := range reflected.MapKeys() {
 			keys = append(keys, key.String())
 		}
-		fields := make(map[string]*structpb.Value, len(keys))
+		fields := make(map[string]*structpb.Value)
 		for _, key := range validKeysFirst(keys, maxPropertyValueBytes) {
+			if c.exhausted() {
+				break
+			}
 			field := boundedValidUTF8(key, maxPropertyValueBytes)
 			if _, exists := fields[field]; exists {
-				*dropped = true
+				c.dropped = true
 				continue
 			}
+			c.charge(len(field) + 1)
 			mapKey := reflect.ValueOf(key).Convert(reflected.Type().Key())
-			fields[field] = valueToProto(reflected.MapIndex(mapKey).Interface(), depth+1, dropped)
+			fields[field] = c.convert(reflected.MapIndex(mapKey).Interface(), depth+1)
 		}
 		return structpb.NewStructValue(&structpb.Struct{Fields: fields})
 	case reflect.Array, reflect.Slice:
-		values := make([]*structpb.Value, reflected.Len())
-		for i := 0; i < reflected.Len(); i++ {
-			values[i] = valueToProto(reflected.Index(i).Interface(), depth+1, dropped)
+		var values []*structpb.Value
+		for i := 0; i < reflected.Len() && !c.exhausted(); i++ {
+			values = append(values, c.convert(reflected.Index(i).Interface(), depth+1))
 		}
 		return structpb.NewListValue(&structpb.ListValue{Values: values})
 	default:
-		return stringValue(fmt.Sprint(value))
+		return c.string(fmt.Sprint(value))
 	}
 }
 
-func stringValue(value string) *structpb.Value {
-	return structpb.NewStringValue(boundedValidUTF8(value, maxPropertyValueBytes))
+// string reads at most remaining+1 bytes of value, so a value that cannot fit costs no more than
+// one that can.
+func (c *propertyConverter) string(value string) *structpb.Value {
+	result := boundedValidUTF8(value, max(c.remaining, 0))
+	c.charge(len(result) + 1)
+	return structpb.NewStringValue(result)
 }
 
 // validKeysFirst sorts keys with valid UTF-8 keys before keys that need replacement,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -293,5 +294,67 @@ func TestOversizedPropertyKeysAreDroppedAndFlagged(t *testing.T) {
 	}
 	if got := properties["nested"].GetStringValue(); got != "<property value truncated>" {
 		t.Fatalf("nested property = %v", properties["nested"])
+	}
+}
+
+type propertiesError map[string]any
+
+func (propertiesError) Error() string { return "properties" }
+
+func (e propertiesError) DurableTaskErrorProperties() map[string]any { return e }
+
+func TestReplacedKeyCollisionAcrossProvidersIsFlaggedInEitherOrder(t *testing.T) {
+	for name, order := range map[string][2]string{
+		"error has replaced key":    {"field\xff", "field\uFFFD"},
+		"provider has replaced key": {"field\uFFFD", "field\xff"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			values := map[string]string{"field\xff": "replaced", "field\uFFFD": "valid"}
+			err := propertiesError{order[0]: values[order[0]]}
+			provider := api.ErrorPropertiesProviderFunc(func(error) map[string]any {
+				return map[string]any{order[1]: values[order[1]]}
+			})
+			properties := failure.FromError(err, provider).GetProperties()
+			if got := properties["field\uFFFD"].GetStringValue(); got != "valid" {
+				t.Fatalf("property = %q", got)
+			}
+			if !properties["go.propertiesTruncated"].GetBoolValue() {
+				t.Fatalf("dropped property was not flagged: %v", properties)
+			}
+		})
+	}
+
+	// Overriding a valid key with another valid value is not a drop.
+	err := propertiesError{"field": "first"}
+	provider := api.ErrorPropertiesProviderFunc(func(error) map[string]any { return map[string]any{"field": "second"} })
+	if properties := failure.FromError(err, provider).GetProperties(); properties["go.propertiesTruncated"] != nil {
+		t.Fatalf("valid override was flagged: %v", properties)
+	}
+}
+
+func TestOversizedNestedPropertyStopsConversionEarly(t *testing.T) {
+	malformed := strings.Repeat("\xff", 32*1024)
+	values := make([]any, 32)
+	for i := range values {
+		values[i] = malformed
+	}
+	properties := map[string]any{"values": values}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	wire := failure.ToProto(&api.FailureDetails{Properties: properties})
+	runtime.ReadMemStats(&after)
+
+	if got := wire.GetProperties()["values"].GetStringValue(); got != "<property value truncated>" {
+		t.Fatalf("property = %v", wire.GetProperties()["values"])
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+		t.Fatalf("allocated %d bytes converting an oversized property", allocated)
+	}
+
+	// A value just under the limit is still converted in full.
+	fits := failure.ToProto(&api.FailureDetails{Properties: map[string]any{"values": []any{malformed[:1024], "ok"}}})
+	if got := fits.GetProperties()["values"].GetListValue().GetValues(); len(got) != 2 || got[1].GetStringValue() != "ok" {
+		t.Fatalf("fitting property = %v", got)
 	}
 }
