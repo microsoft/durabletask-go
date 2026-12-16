@@ -1008,6 +1008,11 @@ var worstCaseRunTime = time.Date(9999, time.December, 31, 23, 59, 59, 999999999,
 // bytes shorter than worstCaseRunTime.
 const scheduleRunSlackBytes = 64
 
+// projectedCompletionTokenBytes is the completion token size the check budgets
+// for. The worker adds the backend's opaque token to every entity completion;
+// this is well above the tokens the backends issue.
+const projectedCompletionTokenBytes = 1024
+
 // validateScheduleRunSize rejects a schedule whose runs could never be
 // delivered. Each run saves the schedule, which retains the orchestration
 // input, and starts the target with the same input in one entity batch result,
@@ -1121,7 +1126,8 @@ func scheduleRunResult(
 				}},
 			},
 		},
-		EntityState: wrapperspb.String(string(stateJSON)),
+		CompletionToken: strings.Repeat("x", projectedCompletionTokenBytes),
+		EntityState:     wrapperspb.String(string(stateJSON)),
 		OperationInfos: []*protos.OperationInfo{{
 			RequestId: uuid.NewString(),
 		}},

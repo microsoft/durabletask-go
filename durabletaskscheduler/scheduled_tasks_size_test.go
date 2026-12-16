@@ -97,7 +97,8 @@ func runScheduleBatch(
 	require.NoError(t, err)
 	require.NotNil(t, ran.Results[0].GetSuccess())
 	require.NotNil(t, ran.Actions[0].GetStartNewOrchestration())
-	// The worker adds routing metadata before completing the batch.
+	// The worker adds the completion token and routing metadata before completing the batch.
+	ran.CompletionToken = strings.Repeat("x", projectedCompletionTokenBytes)
 	ran.OperationInfos = []*protos.OperationInfo{{RequestId: "00000000-0000-0000-0000-000000000000"}}
 	return ran
 }
@@ -329,4 +330,43 @@ func TestScheduleCreateRejectsInvalidPayloadReference(t *testing.T) {
 	}))
 	require.NoError(t, err)
 	requireScheduleValidationFailure(t, created, "externalize")
+}
+
+// The worker adds a completion token to every entity completion, so a run
+// that fits a lowered send limit only without the token must be rejected.
+func TestScheduleCreateBudgetsCompletionToken(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	options := ScheduleCreationOptions{
+		ScheduleID:         "near-limit",
+		OrchestrationName:  "Backup",
+		OrchestrationInput: `"` + strings.Repeat("a", 400*1024) + `"`,
+		Interval:           time.Hour,
+	}
+	config, err := scheduleConfigFromCreate(&task.EntityContext{}, options)
+	require.NoError(t, err)
+	projected, err := scheduleRunResult(&task.EntityContext{}, scheduleState{
+		Status:                 ScheduleStatusActive,
+		ExecutionToken:         newExecutionToken(),
+		ScheduleCreatedAt:      time.Now().UTC(),
+		ScheduleLastModifiedAt: time.Now().UTC(),
+		ScheduleConfiguration:  config,
+	}, "")
+	require.NoError(t, err)
+	require.Len(t, projected.CompletionToken, projectedCompletionTokenBytes)
+	withToken := proto.Size(projected)
+	projected.CompletionToken = ""
+	withoutToken := proto.Size(projected)
+
+	// A send limit between the two sizes rejects the schedule.
+	limit := (withToken + withoutToken) / 2
+	capped := largepayload.WithCompletionPolicy(context.Background(), largepayload.CompletionPolicy{MaxBytes: limit})
+	created, err := executor.ExecuteEntity(capped, scheduleCreateRequest(t, options))
+	require.NoError(t, err)
+	requireScheduleValidationFailure(t, created, "message limit")
+
+	// A limit that covers the token accepts it.
+	capped = largepayload.WithCompletionPolicy(context.Background(), largepayload.CompletionPolicy{MaxBytes: withToken + 64})
+	created, err = executor.ExecuteEntity(capped, scheduleCreateRequest(t, options))
+	require.NoError(t, err)
+	require.NotNil(t, created.Results[0].GetSuccess())
 }
