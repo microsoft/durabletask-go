@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/microsoft/durabletask-go/api"
+	durabletaskclient "github.com/microsoft/durabletask-go/client"
+	"github.com/microsoft/durabletask-go/durabletaskscheduler"
 	"github.com/microsoft/durabletask-go/payload"
 	"github.com/microsoft/durabletask-go/task"
 	"github.com/stretchr/testify/require"
@@ -144,4 +146,54 @@ func TestDTSEmulatorPermanentPayloadFailureReleasesEntityLocks(t *testing.T) {
 	require.Equal(t, `"locked"`, next.SerializedOutput)
 	require.NoError(t, managementClient.PurgeOrchestrationState(ctx, holderID))
 	require.NoError(t, managementClient.PurgeOrchestrationState(ctx, nextID))
+}
+
+// TestDTSEmulatorPayloadFailureDoesNotFailWorkForAnotherVersion checks that a
+// worker rejects a work item for another version before reading its payloads.
+// A v1 worker that can't read the payload must not fail work that a v2 worker
+// can run, as during a rolling deployment.
+func TestDTSEmulatorPayloadFailureDoesNotFailWorkForAnotherVersion(t *testing.T) {
+	store := payload.NewMemoryStore()
+	largePayloads := func(maxBytes int) *api.LargePayloadOptions {
+		return &api.LargePayloadOptions{Store: store, Resolver: store, ThresholdBytes: 16, MaxPayloadBytes: maxBytes}
+	}
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddOrchestratorN("DTSVersionedPayload", func(ctx *task.OrchestrationContext) (any, error) {
+		var input string
+		return input, ctx.GetInput(&input)
+	}))
+	versioning := func(version string) durabletaskclient.TaskHubGrpcWorkerOption {
+		return durabletaskclient.WithTaskVersioning(task.VersioningOptions{
+			Version: version, MatchStrategy: task.VersionMatchStrict, FailureStrategy: task.VersionFailureReject,
+		})
+	}
+	v1Options := emulatorOptions(t)
+	v1Options.LargePayloads = largePayloads(32)
+	startEmulatorWithOptions(t, v1Options, registry, versioning("1.0"))
+	clientOptions := emulatorOptions(t)
+	clientOptions.LargePayloads = largePayloads(1024)
+	client, err := durabletaskscheduler.NewClient(context.Background(), clientOptions, api.DefaultLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	input := strings.Repeat("x", 64)
+	id, err := client.ScheduleNewOrchestration(ctx, "DTSVersionedPayload",
+		api.WithInstanceID(uniqueInstanceID("go-versioned-payload")), api.WithVersion("2.0"), api.WithInput(input))
+	require.NoError(t, err)
+	// The v1 worker rejects the work item repeatedly; it must not fail it.
+	time.Sleep(3 * time.Second)
+	metadata, err := client.FetchOrchestrationMetadata(ctx, id)
+	require.NoError(t, err)
+	require.NotEqual(t, api.RUNTIME_STATUS_FAILED, metadata.RuntimeStatus)
+
+	v2Options := emulatorOptions(t)
+	v2Options.LargePayloads = largePayloads(1024)
+	startEmulatorWithOptions(t, v2Options, registry, versioning("2.0"))
+	metadata, err = client.WaitForOrchestrationCompletion(ctx, id, api.WithFetchPayloads(true))
+	require.NoError(t, err)
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	require.Equal(t, `"`+input+`"`, metadata.SerializedOutput)
+	require.NoError(t, client.PurgeOrchestrationState(ctx, id))
 }

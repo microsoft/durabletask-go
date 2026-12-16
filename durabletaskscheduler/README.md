@@ -560,7 +560,9 @@ container-local or other ephemeral storage is not safe. It syncs each payload
 file and, except on Windows, its directory before returning a reference. On
 Windows, whether the published file survives a crash depends on the filesystem.
 A reference that a memory or file store can't find fails its work item
-permanently (see below).
+permanently (see below). A file store treats a missing file as permanent only
+while its root is the directory it was created with and still holds the
+`.durabletask-payload-store` marker it creates, so an unmounted share is retried.
 
 Identity authentication uses `AccountURL` plus an `azcore.TokenCredential`.
 By default, reads are restricted to the configured
@@ -630,7 +632,10 @@ and Azure Blob 4xx responses other than 408, 409, and 429 (for example, 403
 when the identity lacks a storage role). An orchestration fails and keeps the
 entity unlocks it already emitted. An activity fails. An entity batch keeps the
 entity's previous state, discards its actions, and fails its operations, because
-DTS redelivers a batch that fails as a whole. Other store errors are retried. A
+DTS redelivers a batch that fails as a whole. Other store errors are retried.
+A worker rejects a work item that doesn't match its work-item filters, version, or
+registrations before it reads the item's history or payloads, so a payload it can't
+read never fails work meant for another worker. A
 custom store reports a permanent error by wrapping `api.ErrLargePayloadTooLarge`,
 `api.ErrLargePayloadReference`, or `api.ErrLargePayloadIntegrity`.
 

@@ -284,6 +284,22 @@ func (w *TaskHubGrpcWorker) dispatch(
 	return nil
 }
 
+// workItemPrechecker is implemented by executors that can reject a work item
+// for its version or registration before the worker reads its payloads, so that
+// a payload this worker can't read doesn't fail work meant for another worker.
+type workItemPrechecker interface {
+	PrecheckOrchestrator(pastEvents, newEvents []*protos.HistoryEvent) error
+	PrecheckActivity(name, version string) error
+}
+
+func rejectionDelay(err error, fallback time.Duration) time.Duration {
+	var delayed workItemAbandonDelayError
+	if errors.As(err, &delayed) {
+		return delayed.WorkItemAbandonDelay()
+	}
+	return fallback
+}
+
 func (w *TaskHubGrpcWorker) processOrchestration(
 	ctx context.Context,
 	client protos.TaskHubSidecarServiceClient,
@@ -291,6 +307,17 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	request *protos.OrchestratorRequest,
 ) workItemSettlement {
 	pastEvents := request.PastEvents
+	// Reject what this worker can't run before reading history or payloads.
+	// New events take precedence in orchestrationWorkItemIdentity, so an
+	// identity found there is final.
+	if filters := w.options.workItemFilters; filters != nil {
+		name, version, ok := orchestrationWorkItemIdentity(nil, request.NewEvents)
+		if filters.RejectAllOrchestrations || ok && !matchesWorkItemFilters(filters, true, name, version) {
+			w.logger.Warnf("%s: orchestration work item does not match configured filters; abandoning it", request.InstanceId)
+			_ = w.wait(ctx, w.options.reconnectBaseDelay)
+			return w.abandonOrchestration(ctx, client, completionToken)
+		}
+	}
 	if request.RequiresHistoryStreaming {
 		history, err := w.streamHistory(ctx, client, request)
 		if err != nil {
@@ -307,6 +334,13 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 		if ok && !matchesWorkItemFilters(w.options.workItemFilters, true, name, version) {
 			w.logger.Warnf("%s: orchestration work item does not match configured filters; abandoning it", request.InstanceId)
 			_ = w.wait(ctx, w.options.reconnectBaseDelay)
+			return w.abandonOrchestration(ctx, client, completionToken)
+		}
+	}
+	if prechecker, ok := w.executor.(workItemPrechecker); ok {
+		if err := prechecker.PrecheckOrchestrator(pastEvents, request.NewEvents); err != nil {
+			w.logger.Warnf("%s: orchestration work item rejected; abandoning it: %v", request.InstanceId, err)
+			_ = w.wait(ctx, rejectionDelay(err, w.options.reconnectBaseDelay))
 			return w.abandonOrchestration(ctx, client, completionToken)
 		}
 	}
@@ -758,6 +792,19 @@ func (w *TaskHubGrpcWorker) processActivity(
 		)
 		_ = w.wait(ctx, w.options.reconnectBaseDelay)
 		return w.abandonActivity(ctx, client, completionToken)
+	}
+	if prechecker, ok := w.executor.(workItemPrechecker); ok {
+		if err := prechecker.PrecheckActivity(request.Name, request.Version.GetValue()); err != nil {
+			w.logger.Warnf(
+				"%s/%s#%d: activity work item rejected; abandoning it: %v",
+				request.OrchestrationInstance.InstanceId,
+				request.Name,
+				request.TaskId,
+				err,
+			)
+			_ = w.wait(ctx, rejectionDelay(err, w.options.reconnectBaseDelay))
+			return w.abandonActivity(ctx, client, completionToken)
+		}
 	}
 	if err := largepayload.TransformActivityRequest(ctx, w.options.largePayloads, request); err != nil {
 		if largepayload.IsPermanent(err) {

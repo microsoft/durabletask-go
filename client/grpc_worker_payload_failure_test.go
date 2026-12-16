@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/microsoft/durabletask-go/api"
 	"github.com/microsoft/durabletask-go/internal/largepayload"
@@ -14,6 +16,7 @@ import (
 	"github.com/microsoft/durabletask-go/payload"
 	"github.com/microsoft/durabletask-go/task"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -367,5 +370,148 @@ func TestTaskHubGrpcWorkerEntityHydrationFailureFitsCompletionBound(t *testing.T
 		details := operation.GetFailure().GetFailureDetails()
 		require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), details.GetErrorType())
 		require.True(t, details.GetIsNonRetriable())
+	}
+}
+
+type recordingResolver struct {
+	mu    sync.Mutex
+	reads int
+}
+
+func (r *recordingResolver) Store(context.Context, []byte) (string, error) {
+	return "", errors.New("unused")
+}
+
+func (r *recordingResolver) Resolve(context.Context, string) ([]byte, error) {
+	r.mu.Lock()
+	r.reads++
+	r.mu.Unlock()
+	return nil, fmt.Errorf("%w: this worker can't read the payload", api.ErrLargePayloadReference)
+}
+
+type historyCountingClient struct {
+	*fakeSchedulerClient
+	historyReads int
+}
+
+func (c *historyCountingClient) StreamInstanceHistory(
+	ctx context.Context,
+	request *protos.StreamInstanceHistoryRequest,
+	opts ...grpc.CallOption,
+) (protos.TaskHubSidecarService_StreamInstanceHistoryClient, error) {
+	c.historyReads++
+	return c.fakeSchedulerClient.StreamInstanceHistory(ctx, request, opts...)
+}
+
+// TestTaskHubGrpcWorkerRejectsBeforeReadingPayloads checks that work meant for
+// another worker is abandoned after a delay, without reading its history or
+// large payloads, so a payload this worker can't read doesn't fail it.
+func TestTaskHubGrpcWorkerRejectsBeforeReadingPayloads(t *testing.T) {
+	strictV1 := WithTaskVersioning(task.VersioningOptions{
+		Version: "1.0", MatchStrategy: task.VersionMatchStrict, FailureStrategy: task.VersionFailureReject,
+	})
+	started := func(version string, input *wrapperspb.StringValue) *protos.HistoryEvent {
+		return &protos.HistoryEvent{EventId: -1, EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
+			Name: "orchestration", Version: wrapperspb.String(version), Input: input,
+		}}}
+	}
+	raised := func(t *testing.T) *protos.HistoryEvent {
+		return &protos.HistoryEvent{EventId: -1, EventType: &protos.HistoryEvent_EventRaised{
+			EventRaised: &protos.EventRaisedEvent{Name: "input", Input: externalizedPayload(t, `"large input"`)},
+		}}
+	}
+	other := &WorkItemFilters{Orchestrations: []WorkItemFilter{{Name: "other"}}, Activities: []WorkItemFilter{{Name: "other"}}}
+
+	tests := []struct {
+		name         string
+		options      []TaskHubGrpcWorkerOption
+		orchestrator func(t *testing.T) *protos.OrchestratorRequest
+		activity     func(t *testing.T) *protos.ActivityRequest
+		delay        time.Duration
+	}{
+		{
+			name:    "orchestration version",
+			options: []TaskHubGrpcWorkerOption{strictV1},
+			orchestrator: func(t *testing.T) *protos.OrchestratorRequest {
+				return &protos.OrchestratorRequest{InstanceId: "i", NewEvents: []*protos.HistoryEvent{started("2.0", externalizedPayload(t, `"large input"`))}}
+			},
+			delay: time.Second,
+		},
+		{
+			name:    "resumed orchestration filter",
+			options: []TaskHubGrpcWorkerOption{WithWorkItemFilters(other)},
+			orchestrator: func(t *testing.T) *protos.OrchestratorRequest {
+				return &protos.OrchestratorRequest{
+					InstanceId: "i",
+					PastEvents: []*protos.HistoryEvent{started("", nil)},
+					NewEvents:  []*protos.HistoryEvent{raised(t)},
+				}
+			},
+			delay: time.Millisecond,
+		},
+		{
+			name:    "streamed orchestration filter",
+			options: []TaskHubGrpcWorkerOption{WithWorkItemFilters(other)},
+			orchestrator: func(t *testing.T) *protos.OrchestratorRequest {
+				return &protos.OrchestratorRequest{InstanceId: "i", RequiresHistoryStreaming: true, NewEvents: []*protos.HistoryEvent{started("", externalizedPayload(t, `"x"`))}}
+			},
+			delay: time.Millisecond,
+		},
+		{
+			name:    "reject all orchestrations",
+			options: []TaskHubGrpcWorkerOption{WithWorkItemFilters(&WorkItemFilters{RejectAllOrchestrations: true})},
+			orchestrator: func(t *testing.T) *protos.OrchestratorRequest {
+				return &protos.OrchestratorRequest{InstanceId: "i", RequiresHistoryStreaming: true, NewEvents: []*protos.HistoryEvent{raised(t)}}
+			},
+			delay: time.Millisecond,
+		},
+		{
+			name:    "activity version",
+			options: []TaskHubGrpcWorkerOption{strictV1},
+			activity: func(t *testing.T) *protos.ActivityRequest {
+				return &protos.ActivityRequest{Name: "activity", Version: wrapperspb.String("2.0"), Input: externalizedPayload(t, `"large input"`)}
+			},
+			delay: time.Second,
+		},
+		{
+			name:    "activity filter",
+			options: []TaskHubGrpcWorkerOption{WithWorkItemFilters(other)},
+			activity: func(t *testing.T) *protos.ActivityRequest {
+				return &protos.ActivityRequest{Name: "activity", Input: externalizedPayload(t, `"large input"`)}
+			},
+			delay: time.Millisecond,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resolver := new(recordingResolver)
+			client := &historyCountingClient{fakeSchedulerClient: new(fakeSchedulerClient)}
+			options := append([]TaskHubGrpcWorkerOption{WithWorkerLargePayloads(&api.LargePayloadOptions{
+				Store: resolver, Resolver: resolver, ThresholdBytes: 16, MaxPayloadBytes: 32,
+			})}, test.options...)
+			worker := newFakeWorker(t, client.fakeSchedulerClient, options...)
+			var waits []time.Duration
+			worker.options.waitFn = func(_ context.Context, delay time.Duration) error {
+				waits = append(waits, delay)
+				return nil
+			}
+
+			var outcome workItemSettlement
+			if test.orchestrator != nil {
+				outcome = worker.processOrchestration(context.Background(), client, "token", test.orchestrator(t))
+				require.Equal(t, 1, client.orchestrationAbandons)
+				require.Empty(t, client.orchestrationCompletions)
+			} else {
+				request := test.activity(t)
+				request.OrchestrationInstance = &protos.OrchestrationInstance{InstanceId: "i"}
+				outcome = worker.processActivity(context.Background(), client, "token", request)
+				require.Equal(t, 1, client.activityAbandons)
+				require.Empty(t, client.activityCompletions)
+			}
+			require.Equal(t, workItemAbandoned, outcome)
+			require.Zero(t, resolver.reads)
+			require.Zero(t, client.historyReads)
+			require.Equal(t, []time.Duration{test.delay}, waits)
+		})
 	}
 }
