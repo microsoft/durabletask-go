@@ -904,6 +904,8 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 				&protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}, time.Time{})
 		}
 		if size := proto.Size(result); size > w.options.maxOrchestratorCompletionBytes {
+			// The original state is sent as received, not externalized again;
+			// see the DTS README.
 			w.logger.Errorf(
 				"%s: the entity's state and the routing of its %d operations alone take %d bytes, more than the %d-byte worker completion bound; the batch can't be settled",
 				request.GetInstanceId(), len(operationInfos), size, w.options.maxOrchestratorCompletionBytes,

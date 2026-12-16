@@ -195,7 +195,9 @@ result isn't applied: the entity state is unchanged, its calls fail with the
 non-retriable `EntityResultTooLarge`, and its signals are dropped with an error
 log. If the entity's state and the routing of its operations alone exceed the
 bound, no result for the batch can fit; the worker logs an error and the batch
-runs again. Without these checks DTS would reject the completion and the work item
+runs again. The fallback sends the unchanged state exactly as the worker
+received it and doesn't externalize it again, so inline state larger than the
+bound has the same limit even when large-payload storage is configured. Without these checks DTS would reject the completion and the work item
 would run again indefinitely. The legacy
 `isPartial`/`chunkIndex` response fields are deprecated; the Go worker does not
 use them because validation against the current DTS emulator did not provide a
