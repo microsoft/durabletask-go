@@ -519,6 +519,14 @@ func TestHistoryReadsMatchDTS(t *testing.T) {
 
 	_, err = c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: "made-up"})
 	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+	delivered := 0
+	err = c.StreamOrchestrationHistory(ctx, id, api.HistoryQuery{ExecutionID: first.ExecutionID},
+		func(*api.HistoryEvent) error {
+			delivered++
+			return nil
+		})
+	require.ErrorIs(t, err, api.ErrHistoryExecutionMismatch)
+	assert.Zero(t, delivered)
 	current, err := c.GetOrchestrationHistory(ctx, id, api.HistoryQuery{})
 	require.NoError(t, err)
 	assert.Equal(t, second.ExecutionID, current.ExecutionID)

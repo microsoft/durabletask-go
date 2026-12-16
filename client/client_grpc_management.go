@@ -46,6 +46,10 @@ func (c *TaskHubGrpcClient) StreamOrchestrationHistory(
 	if normalized.ExecutionID != "" {
 		request.ExecutionId = wrapperspb.String(normalized.ExecutionID)
 	}
+	handler, finish, err := historyconv.PinExecution(normalized, handler)
+	if err != nil {
+		return err
+	}
 
 	streamContext, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -59,7 +63,7 @@ func (c *TaskHubGrpcClient) StreamOrchestrationHistory(
 	for {
 		chunk, recvErr := stream.Recv()
 		if errors.Is(recvErr, io.EOF) {
-			return nil
+			return finish()
 		}
 		if recvErr != nil {
 			return clientRPCError(ctx, "failed to stream orchestration history", recvErr)

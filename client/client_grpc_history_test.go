@@ -55,9 +55,9 @@ func (s *historyClientStream) Recv() (*protos.HistoryChunk, error) {
 func TestTaskHubGrpcClientStreamsHistoryInOrder(t *testing.T) {
 	scheduler := &historySchedulerClient{stream: &historyClientStream{
 		chunks: []*protos.HistoryChunk{
-			{Events: []*protos.HistoryEvent{historyGenericEvent(1, `"one"`)}},
+			{Events: []*protos.HistoryEvent{historyGenericEvent(1, `"one"`), historyStartedEvent("execution")}},
 			{},
-			{Events: []*protos.HistoryEvent{historyGenericEvent(2, `"two"`)}},
+			{Events: []*protos.HistoryEvent{historyGenericEvent(2, `"two"`), historyGenericEvent(3, `"three"`)}},
 		},
 	}}
 	client := &TaskHubGrpcClient{
@@ -71,6 +71,10 @@ func TestTaskHubGrpcClientStreamsHistoryInOrder(t *testing.T) {
 		"instance",
 		api.HistoryQuery{ExecutionID: "execution", MaxEvents: 1},
 		func(event *api.HistoryEvent) error {
+			if event.Type == api.HistoryEventExecutionStarted {
+				values = append(values, "started")
+				return nil
+			}
 			var value string
 			require.NoError(t, event.ReadData(&value))
 			values = append(values, value)
@@ -78,10 +82,110 @@ func TestTaskHubGrpcClientStreamsHistoryInOrder(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	require.Equal(t, []string{"one", "two"}, values)
+	require.Equal(t, []string{"one", "started", "two", "three"}, values)
 	require.Equal(t, "instance", scheduler.request.InstanceId)
 	require.Equal(t, "execution", scheduler.request.ExecutionId.GetValue())
 	require.False(t, scheduler.request.ForWorkItemProcessing)
+}
+
+// TestTaskHubGrpcClientStreamHistoryExecutionIdentity covers issue #220: a
+// service that ignores the requested execution ID must not deliver another
+// execution's events to a pinned stream handler.
+func TestTaskHubGrpcClientStreamHistoryExecutionIdentity(t *testing.T) {
+	orchestratorStarted := func(id int32) *protos.HistoryEvent {
+		return &protos.HistoryEvent{EventId: id, EventType: &protos.HistoryEvent_OrchestratorStarted{
+			OrchestratorStarted: &protos.OrchestratorStartedEvent{},
+		}}
+	}
+	for _, test := range []struct {
+		name      string
+		query     api.HistoryQuery
+		chunks    [][]*protos.HistoryEvent
+		delivered []api.HistoryEventType
+		wantError error
+	}{
+		{
+			name:      "pinned mismatch delivers nothing",
+			query:     api.HistoryQuery{ExecutionID: "A"},
+			chunks:    [][]*protos.HistoryEvent{{orchestratorStarted(1)}, {historyStartedEvent("B"), historyGenericEvent(2, "x")}},
+			wantError: api.ErrHistoryExecutionMismatch,
+		},
+		{
+			name:      "pinned empty",
+			query:     api.HistoryQuery{ExecutionID: "A"},
+			wantError: api.ErrHistoryExecutionMismatch,
+		},
+		{
+			name:      "pinned without ExecutionStarted delivers nothing",
+			query:     api.HistoryQuery{ExecutionID: "A"},
+			chunks:    [][]*protos.HistoryEvent{{orchestratorStarted(1), historyGenericEvent(2, "x")}},
+			wantError: api.ErrHistoryExecutionMismatch,
+		},
+		{
+			name:      "pinned missing execution ID",
+			query:     api.HistoryQuery{ExecutionID: "A"},
+			chunks:    [][]*protos.HistoryEvent{{orchestratorStarted(1), historyStartedEvent("")}},
+			wantError: api.ErrHistoryExecutionMismatch,
+		},
+		{
+			name:  "pinned later conflict",
+			query: api.HistoryQuery{ExecutionID: "A"},
+			chunks: [][]*protos.HistoryEvent{
+				{orchestratorStarted(1), historyStartedEvent("A")},
+				{historyStartedEvent("B")},
+			},
+			delivered: []api.HistoryEventType{api.HistoryEventOrchestratorStarted, api.HistoryEventExecutionStarted},
+			wantError: api.ErrHistoryExecutionMismatch,
+		},
+		{
+			name:  "pinned match",
+			query: api.HistoryQuery{ExecutionID: "A"},
+			chunks: [][]*protos.HistoryEvent{
+				{orchestratorStarted(1)},
+				{historyStartedEvent("A"), historyGenericEvent(2, "x")},
+			},
+			delivered: []api.HistoryEventType{
+				api.HistoryEventOrchestratorStarted, api.HistoryEventExecutionStarted, api.HistoryEventGeneric,
+			},
+		},
+		{
+			name:      "pinned held events are bounded",
+			query:     api.HistoryQuery{ExecutionID: "A", MaxEvents: 1},
+			chunks:    [][]*protos.HistoryEvent{{orchestratorStarted(1), historyGenericEvent(2, "x"), historyStartedEvent("A")}},
+			wantError: api.ErrHistoryLimitExceeded,
+		},
+		{
+			name:   "unpinned is unchanged",
+			chunks: [][]*protos.HistoryEvent{{historyStartedEvent("A"), historyStartedEvent("B")}},
+			delivered: []api.HistoryEventType{
+				api.HistoryEventExecutionStarted, api.HistoryEventExecutionStarted,
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stream := &historyClientStream{}
+			for _, events := range test.chunks {
+				stream.chunks = append(stream.chunks, &protos.HistoryChunk{Events: events})
+			}
+			client := &TaskHubGrpcClient{
+				client:    &historySchedulerClient{stream: stream},
+				logger:    api.DefaultLogger(),
+				converter: api.DefaultDataConverter(),
+			}
+			var delivered []api.HistoryEventType
+			err := client.StreamOrchestrationHistory(context.Background(), "instance", test.query,
+				func(event *api.HistoryEvent) error {
+					delivered = append(delivered, event.Type)
+					return nil
+				})
+			if test.wantError != nil {
+				require.ErrorIs(t, err, test.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, test.delivered, delivered)
+		})
+	}
 }
 
 func TestTaskHubGrpcClientHistoryLimitAndErrors(t *testing.T) {
