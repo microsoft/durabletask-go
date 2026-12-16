@@ -1230,6 +1230,58 @@ func TestActivityQueuedBeforeContinueAsNewUsesCurrentExecution(t *testing.T) {
 	require.Equal(t, `"R"`, inst.pending[0].GetTaskCompleted().GetResult().GetValue())
 }
 
+func TestChildOfPreviousExecutionDoesNotCompleteNewExecutionTask(t *testing.T) {
+	s := NewServer()
+	defer s.Close()
+	ctx := context.Background()
+	_, err := s.StartInstance(ctx, &protos.CreateInstanceRequest{InstanceId: "parent", Name: "orchestrator"})
+	require.NoError(t, err)
+	parent := s.instances["parent"]
+	createChild := func(id string) *protos.OrchestratorAction {
+		return &protos.OrchestratorAction{Id: 0, OrchestratorActionType: &protos.OrchestratorAction_CreateSubOrchestration{
+			CreateSubOrchestration: &protos.CreateSubOrchestrationAction{InstanceId: id, Name: "orchestrator"},
+		}}
+	}
+	completeWith := func(status protos.OrchestrationStatus, result string) *protos.OrchestratorAction {
+		return &protos.OrchestratorAction{OrchestratorActionType: &protos.OrchestratorAction_CompleteOrchestration{
+			CompleteOrchestration: &protos.CompleteOrchestrationAction{OrchestrationStatus: status, Result: wrapperspb.String(result)},
+		}}
+	}
+	next := func(instanceID string) *protos.WorkItem {
+		t.Helper()
+		item := s.nextWorkItemLocked(nil, 1, workItemLimits{})
+		require.Equal(t, instanceID, item.GetOrchestratorRequest().GetInstanceId())
+		return item
+	}
+	complete := func(item *protos.WorkItem, actions ...*protos.OrchestratorAction) {
+		t.Helper()
+		_, err := s.CompleteOrchestratorTask(ctx, &protos.OrchestratorResponse{
+			CompletionToken: item.GetCompletionToken(), Actions: actions,
+		})
+		require.NoError(t, err)
+	}
+
+	complete(next("parent"), createChild("old-child"))
+	first := parent.executionID
+	oldChild := next("old-child")
+	_, err = s.RaiseEvent(ctx, &protos.RaiseEventRequest{InstanceId: "parent", Name: "next"})
+	require.NoError(t, err)
+	complete(next("parent"), completeWith(protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW, ""))
+	require.NotEqual(t, first, parent.executionID)
+	// The new execution reuses task ID 0 for a different child.
+	complete(next("parent"), createChild("new-child"))
+
+	complete(oldChild, completeWith(protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, `"old"`))
+	require.Empty(t, parent.pending, "a child of the replaced execution doesn't complete the new execution's task")
+
+	complete(next("new-child"), completeWith(protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, `"new"`))
+	require.Len(t, parent.pending, 1)
+	completed := parent.pending[0].GetSubOrchestrationInstanceCompleted()
+	require.NotNil(t, completed)
+	assert.Equal(t, int32(0), completed.GetTaskScheduledId())
+	assert.Equal(t, `"new"`, completed.GetResult().GetValue())
+}
+
 func TestAbandonedActivityIsCanceledAfterInstanceEnds(t *testing.T) {
 	s := NewServer()
 	defer s.Close()
