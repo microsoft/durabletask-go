@@ -1857,6 +1857,44 @@ func TestFailOversizedOrchestratorResponseFailsLargeFanout(t *testing.T) {
 	require.Contains(t, failure.GetFailureDetails().GetErrorMessage(), "reduce per-turn fan-out")
 }
 
+func TestFailOversizedOrchestratorResponseReleasesHeldEntityLocks(t *testing.T) {
+	const maxBytes = 1024
+	lockRequested := &protos.HistoryEvent{EventId: 1, EventType: &protos.HistoryEvent_EntityLockRequested{
+		EntityLockRequested: &protos.EntityLockRequestedEvent{
+			CriticalSectionId: "section",
+			LockSet:           []string{"@e@a", "@e@b", "@e@c"},
+		},
+	}}
+	releasedInHistory := &protos.HistoryEvent{EventId: 2, EventType: &protos.HistoryEvent_EntityUnlockSent{
+		EntityUnlockSent: &protos.EntityUnlockSentEvent{
+			CriticalSectionId: "section",
+			TargetInstanceId:  wrapperspb.String("@e@c"),
+		},
+	}}
+	emitted := helpers.NewEntityUnlockSentAction(7, "section", "instance", "@e@a")
+	response := &protos.OrchestratorResponse{
+		InstanceId:      "instance",
+		CompletionToken: "token",
+		Actions: []*protos.OrchestratorAction{
+			emitted,
+			helpers.NewScheduleTaskAction(8, "big", wrapperspb.String(strings.Repeat("x", 2*maxBytes))),
+		},
+	}
+
+	bounded := failOversizedOrchestratorResponse(response, maxBytes,
+		[]*protos.HistoryEvent{lockRequested}, []*protos.HistoryEvent{releasedInHistory})
+	require.Len(t, bounded.Actions, 3)
+	require.Same(t, emitted, bounded.Actions[0], "the response's own unlock is kept")
+	added := bounded.Actions[1].GetSendEntityMessage().GetEntityUnlockSent()
+	require.NotNil(t, added, "the lock still held in history is released")
+	require.Equal(t, "@e@b", added.GetTargetInstanceId().GetValue())
+	require.Equal(t, "section", added.GetCriticalSectionId())
+	require.Equal(t, "instance", added.GetParentInstanceId().GetValue())
+	failure := bounded.Actions[2].GetCompleteOrchestration()
+	require.Equal(t, string(api.ErrorTypeOrchestratorResponseTooLarge), failure.GetFailureDetails().GetErrorType())
+	require.LessOrEqual(t, proto.Size(bounded), maxBytes)
+}
+
 func TestFailOversizedOrchestratorResponseIdentifiesOversizedAction(t *testing.T) {
 	const maxBytes = 256
 	response := &protos.OrchestratorResponse{

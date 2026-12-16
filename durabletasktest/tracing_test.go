@@ -93,7 +93,7 @@ func TestTracingOversizedEntityBatchReportsWorkerOutcome(t *testing.T) {
 		return len(spans) > 0
 	}, 10*time.Second, 5*time.Millisecond)
 	require.Len(t, spans, 1)
-	require.Equal(t, codes.Unset, spans[0].Status().Code)
+	require.Equal(t, codes.Error, spans[0].Status().Code)
 }
 
 // orchestrationSpanWithStatus waits for an orchestration span: the worker
