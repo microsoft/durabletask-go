@@ -228,7 +228,7 @@ func addProperties(
 		keys = append(keys, key)
 	}
 	truncated := false
-	for _, rawKey := range validKeysFirst(keys) {
+	for _, rawKey := range validKeysFirst(keys, maxPropertiesBytes) {
 		key := boundedValidUTF8(rawKey, maxPropertiesBytes)
 		oldValue, exists := details.GetProperties()[key]
 		if exists && key != rawKey {
@@ -351,7 +351,7 @@ func valueToProto(value any, depth int, dropped *bool) *structpb.Value {
 			keys = append(keys, key.String())
 		}
 		fields := make(map[string]*structpb.Value, len(keys))
-		for _, key := range validKeysFirst(keys) {
+		for _, key := range validKeysFirst(keys, maxPropertyValueBytes) {
 			field := boundedValidUTF8(key, maxPropertyValueBytes)
 			if _, exists := fields[field]; exists {
 				*dropped = true
@@ -377,12 +377,13 @@ func stringValue(value string) *structpb.Value {
 }
 
 // validKeysFirst sorts keys with valid UTF-8 keys before keys that need replacement,
-// so a replaced key never displaces a key that was already valid.
-func validKeysFirst(keys []string) []string {
+// so a replaced key never displaces a key that was already valid. Keys longer than limit cannot fit
+// the property budget, so they are grouped with replaced keys without scanning them.
+func validKeysFirst(keys []string, limit int) []string {
 	valid := keys[:0:0]
 	var invalid []string
 	for _, key := range keys {
-		if utf8.ValidString(key) {
+		if len(key) <= limit && utf8.ValidString(key) {
 			valid = append(valid, key)
 		} else {
 			invalid = append(invalid, key)

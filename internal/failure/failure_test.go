@@ -276,3 +276,22 @@ func TestReplacedPropertyKeysDoNotOverwriteValidKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestOversizedPropertyKeysAreDroppedAndFlagged(t *testing.T) {
+	long := strings.Repeat("k", 1<<20) + "\xff"
+	wire := failure.ToProto(&api.FailureDetails{Properties: map[string]any{
+		"valid":  "kept",
+		long:     "dropped",
+		"nested": map[string]any{long: "dropped"},
+	}})
+	properties := wire.GetProperties()
+	if got := properties["valid"].GetStringValue(); got != "kept" {
+		t.Fatalf("valid property = %q", got)
+	}
+	if len(properties) != 3 || !properties["go.propertiesTruncated"].GetBoolValue() {
+		t.Fatalf("properties = %v", properties)
+	}
+	if got := properties["nested"].GetStringValue(); got != "<property value truncated>" {
+		t.Fatalf("nested property = %v", properties["nested"])
+	}
+}
