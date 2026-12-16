@@ -1,18 +1,23 @@
 package largepayload
 
-import "context"
+import (
+	"context"
+
+	"github.com/microsoft/durabletask-go/api"
+)
 
 type externalizationKey struct{}
 
-// WithExternalization marks ctx as belonging to a work item whose payloads the
-// worker externalizes before completing it. Handlers that preflight message
-// sizes use it to defer to externalization instead of rejecting large payloads.
-func WithExternalization(ctx context.Context) context.Context {
-	return context.WithValue(ctx, externalizationKey{}, true)
+// WithExternalization records on ctx the large-payload options the worker
+// applies to a work item's completion. Handlers that preflight message sizes
+// use them to project which payloads the completion carries inline.
+func WithExternalization(ctx context.Context, options *api.LargePayloadOptions) context.Context {
+	return context.WithValue(ctx, externalizationKey{}, options)
 }
 
-// ExternalizationEnabled reports whether ctx was marked by WithExternalization.
-func ExternalizationEnabled(ctx context.Context) bool {
-	enabled, _ := ctx.Value(externalizationKey{}).(bool)
-	return enabled
+// ExternalizationOptions returns the options recorded by WithExternalization,
+// or nil when the work item's payloads stay inline.
+func ExternalizationOptions(ctx context.Context) *api.LargePayloadOptions {
+	options, _ := ctx.Value(externalizationKey{}).(*api.LargePayloadOptions)
+	return options
 }

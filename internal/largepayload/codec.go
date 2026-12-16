@@ -316,6 +316,59 @@ func TransformEntityBatchResult(
 		return nil
 	}
 	plan := newTransformPlan(options, Externalize)
+	planEntityBatchResult(plan, result)
+	return plan.run(ctx)
+}
+
+// ProjectedReferenceBytes is the size ProjectEntityBatchResult assumes for a
+// payload reference. It is larger than the references and tokens the SDK's
+// payload stores produce, so a projection is not smaller than the message
+// that externalization yields with those stores.
+const ProjectedReferenceBytes = 2048
+
+// ProjectEntityBatchResult applies TransformEntityBatchResult's rules to result
+// without storing anything: payloads that would be externalized are replaced
+// with ProjectedReferenceBytes placeholders, and a payload over the configured
+// maximum fails as externalization would.
+func ProjectEntityBatchResult(options *api.LargePayloadOptions, result *protos.EntityBatchResult) error {
+	if result == nil {
+		return nil
+	}
+	plan := newTransformPlan(options, projectExternalized)
+	planEntityBatchResult(plan, result)
+	return plan.run(context.Background())
+}
+
+func projectExternalized(
+	_ context.Context,
+	options *api.LargePayloadOptions,
+	value *wrapperspb.StringValue,
+) (*wrapperspb.StringValue, error) {
+	if value == nil || options == nil {
+		return value, nil
+	}
+	normalized, err := api.NormalizeLargePayloadOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	isToken, err := isNativePayloadToken(normalized.TokenStore, value.GetValue())
+	if err != nil {
+		return nil, err
+	}
+	if isToken || isRecognizedReference(value.GetValue()) {
+		return value, nil
+	}
+	size := len(value.GetValue())
+	if size > normalized.MaxPayloadBytes {
+		return nil, fmt.Errorf("%w: %d bytes exceeds %d", api.ErrLargePayloadTooLarge, size, normalized.MaxPayloadBytes)
+	}
+	if !exceedsThreshold(normalized, size) {
+		return value, nil
+	}
+	return wrapperspb.String(strings.Repeat("x", ProjectedReferenceBytes)), nil
+}
+
+func planEntityBatchResult(plan *transformPlan, result *protos.EntityBatchResult) {
 	plan.add(&result.EntityState)
 	for _, operationResult := range result.Results {
 		if operationResult == nil || operationResult.GetSuccess() == nil {
@@ -334,7 +387,6 @@ func TransformEntityBatchResult(
 			plan.add(&action.GetStartNewOrchestration().Input)
 		}
 	}
-	return plan.run(ctx)
 }
 
 func TransformOrchestrationState(ctx context.Context, options *api.LargePayloadOptions, state *protos.OrchestrationState) error {

@@ -505,9 +505,12 @@ orchestrators; auto filters include them from the registry.
 Each run stores the schedule, including its orchestration input, and starts the
 target with that input in the same message, so a run carries the input twice.
 `Create` and `Update` fail with `ErrScheduleValidation` when a run would exceed
-the 4 MiB message limit, unless the worker that owns the schedule externalizes
-large payloads. Unlike the .NET and Python SDKs, which accept the schedule and
-fail every run, the Go worker rejects it up front.
+the 4 MiB message limit, or when a payload would exceed the maximum size for
+large-payload externalization. The check applies the worker's large-payload
+threshold, so a payload below the threshold counts as inline. It estimates a
+run that executes alone. A batch that combines a run with other operations on
+the same schedule carries more. Unlike the .NET and Python SDKs, which accept
+the schedule and fail every run, the Go worker rejects it up front.
 
 ### Data converters
 

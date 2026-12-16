@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/durabletask-go/api"
 	"github.com/microsoft/durabletask-go/internal/largepayload"
 	"github.com/microsoft/durabletask-go/internal/protos"
+	"github.com/microsoft/durabletask-go/payload"
 	"github.com/microsoft/durabletask-go/task"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -19,6 +20,25 @@ import (
 // largeScheduleInput fits a single 4 MiB message but not two copies of it.
 func largeScheduleInput() string {
 	return `"` + strings.Repeat("a", 2200*1024) + `"`
+}
+
+var scheduleSizeCases = []struct {
+	name string
+	tags map[string]string
+}{
+	{name: "direct start"},
+	{name: "wrapped start", tags: map[string]string{"team": "ops"}},
+}
+
+func largeScheduleOptions(tags map[string]string) ScheduleCreationOptions {
+	return ScheduleCreationOptions{
+		ScheduleID:             "big",
+		OrchestrationName:      "Backup",
+		OrchestrationInput:     largeScheduleInput(),
+		Interval:               time.Hour,
+		StartImmediatelyIfLate: true,
+		Tags:                   tags,
+	}
 }
 
 func scheduleCreateRequest(t *testing.T, options ScheduleCreationOptions) *protos.EntityBatchRequest {
@@ -32,6 +52,25 @@ func scheduleCreateRequest(t *testing.T, options ScheduleCreationOptions) *proto
 			Input:     wrapperspb.String(input),
 		}},
 	}
+}
+
+// storedScheduleState builds the state a successful Create would store,
+// without the size check, so tests can run a schedule the check rejects.
+func storedScheduleState(t *testing.T, options ScheduleCreationOptions) *wrapperspb.StringValue {
+	t.Helper()
+	ctx := &task.EntityContext{}
+	config, err := scheduleConfigFromCreate(ctx, options)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	payload, err := json.Marshal(scheduleState{
+		Status:                 ScheduleStatusActive,
+		ExecutionToken:         newExecutionToken(),
+		ScheduleCreatedAt:      now,
+		ScheduleLastModifiedAt: now,
+		ScheduleConfiguration:  config,
+	})
+	require.NoError(t, err)
+	return wrapperspb.String(string(payload))
 }
 
 func runScheduleBatch(
@@ -57,65 +96,112 @@ func runScheduleBatch(
 	})
 	require.NoError(t, err)
 	require.NotNil(t, ran.Results[0].GetSuccess())
+	require.NotNil(t, ran.Actions[0].GetStartNewOrchestration())
 	// The worker adds routing metadata before completing the batch.
 	ran.OperationInfos = []*protos.OperationInfo{{RequestId: "00000000-0000-0000-0000-000000000000"}}
 	return ran
 }
 
-func requireScheduleValidationFailure(t *testing.T, result *protos.EntityBatchResult) {
+func requireScheduleValidationFailure(t *testing.T, result *protos.EntityBatchResult, message string) {
 	t.Helper()
 	require.Len(t, result.Results, 1)
 	failure := result.Results[0].GetFailure()
 	require.NotNil(t, failure, "the operation should fail")
 	require.Equal(t, string(scheduleValidationErrorType), failure.GetFailureDetails().GetErrorType())
-	require.Contains(t, failure.GetFailureDetails().GetErrorMessage(), "message limit")
+	require.Contains(t, failure.GetFailureDetails().GetErrorMessage(), message)
 	require.Nil(t, result.EntityState)
 	require.Empty(t, result.Actions)
 }
 
-func TestScheduleCreateRejectsInputThatNoRunCanCarry(t *testing.T) {
+func newScheduleSizeExecutor(t *testing.T) entityExecutor {
+	t.Helper()
 	registry := task.NewTaskRegistry()
 	require.NoError(t, RegisterScheduledTasks(registry))
-	executor := task.NewTaskExecutor(registry).(entityExecutor)
+	return task.NewTaskExecutor(registry).(entityExecutor)
+}
 
-	for _, tc := range []struct {
-		name string
-		tags map[string]string
-	}{
-		{name: "direct start"},
-		{name: "wrapped start", tags: map[string]string{"team": "ops"}},
-	} {
+func TestScheduleCreateRejectsInputThatNoRunCanCarry(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	for _, tc := range scheduleSizeCases {
 		t.Run(tc.name, func(t *testing.T) {
-			request := scheduleCreateRequest(t, ScheduleCreationOptions{
-				ScheduleID:             "big",
-				OrchestrationName:      "Backup",
-				OrchestrationInput:     largeScheduleInput(),
-				Interval:               time.Hour,
-				StartImmediatelyIfLate: true,
-				Tags:                   tc.tags,
-			})
+			options := largeScheduleOptions(tc.tags)
+			request := scheduleCreateRequest(t, options)
 			// The creation request itself fits a message.
 			require.Less(t, proto.Size(request), 4<<20)
 
 			created, err := executor.ExecuteEntity(context.Background(), request)
 			require.NoError(t, err)
-			requireScheduleValidationFailure(t, created)
+			requireScheduleValidationFailure(t, created, "message limit")
 
 			// Without the check, every run would exceed the message limit.
-			externalized := largepayload.WithExternalization(context.Background())
-			created, err = executor.ExecuteEntity(externalized, request)
-			require.NoError(t, err)
-			require.NotNil(t, created.Results[0].GetSuccess())
-			ran := runScheduleBatch(t, externalized, executor, "big", created.EntityState)
+			ran := runScheduleBatch(t, context.Background(), executor, "big", storedScheduleState(t, options))
 			require.Greater(t, proto.Size(ran), 4<<20)
 		})
 	}
 }
 
+// Configured externalization doesn't help when both copies stay below the
+// threshold, so the check must still reject the schedule.
+func TestScheduleCreateRejectsInputThatStaysInlineWithExternalization(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	store := payload.NewMemoryStore()
+	options := &api.LargePayloadOptions{Store: store, Resolver: store, ThresholdBytes: 3 << 20}
+	ctx := largepayload.WithExternalization(context.Background(), options)
+	for _, tc := range scheduleSizeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, largeScheduleOptions(tc.tags)))
+			require.NoError(t, err)
+			requireScheduleValidationFailure(t, created, "message limit")
+
+			ran := runScheduleBatch(t, ctx, executor, "big", storedScheduleState(t, largeScheduleOptions(tc.tags)))
+			require.NoError(t, largepayload.TransformEntityBatchResult(ctx, options, ran))
+			require.Greater(t, proto.Size(ran), 4<<20)
+		})
+	}
+}
+
+// A payload over the configured maximum fails every run's externalization.
+func TestScheduleCreateRejectsInputThatCannotBeExternalized(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	store := payload.NewMemoryStore()
+	input := largeScheduleInput()
+	// The input fits the maximum, but the stored state that contains it doesn't.
+	options := &api.LargePayloadOptions{Store: store, Resolver: store, MaxPayloadBytes: len(input) + 16}
+	ctx := largepayload.WithExternalization(context.Background(), options)
+	for _, tc := range scheduleSizeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, largeScheduleOptions(tc.tags)))
+			require.NoError(t, err)
+			requireScheduleValidationFailure(t, created, "externalize")
+
+			ran := runScheduleBatch(t, ctx, executor, "big", storedScheduleState(t, largeScheduleOptions(tc.tags)))
+			require.ErrorIs(t, largepayload.TransformEntityBatchResult(ctx, options, ran), api.ErrLargePayloadTooLarge)
+		})
+	}
+}
+
+// When externalization moves the copies out, Create succeeds and the
+// externalized run result fits the message limit.
+func TestScheduleCreateAcceptsInputThatIsExternalized(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	for _, tc := range scheduleSizeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := payload.NewMemoryStore()
+			options := &api.LargePayloadOptions{Store: store, Resolver: store}
+			ctx := largepayload.WithExternalization(context.Background(), options)
+			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, largeScheduleOptions(tc.tags)))
+			require.NoError(t, err)
+			require.NotNil(t, created.Results[0].GetSuccess())
+
+			ran := runScheduleBatch(t, ctx, executor, "big", created.EntityState)
+			require.NoError(t, largepayload.TransformEntityBatchResult(ctx, options, ran))
+			require.Less(t, proto.Size(ran), maxScheduleRunResultBytes)
+		})
+	}
+}
+
 func TestScheduleUpdateRejectsInputThatNoRunCanCarry(t *testing.T) {
-	registry := task.NewTaskRegistry()
-	require.NoError(t, RegisterScheduledTasks(registry))
-	executor := task.NewTaskExecutor(registry).(entityExecutor)
+	executor := newScheduleSizeExecutor(t)
 	created, err := executor.ExecuteEntity(context.Background(), scheduleCreateRequest(t, ScheduleCreationOptions{
 		ScheduleID:         "small",
 		OrchestrationName:  "Backup",
@@ -144,26 +230,21 @@ func TestScheduleUpdateRejectsInputThatNoRunCanCarry(t *testing.T) {
 	require.Equal(t, created.EntityState.GetValue(), updated.EntityState.GetValue())
 }
 
-// The preflight must measure the same envelope a run sends, so it can't accept
+// The preflight must build the same envelope a run sends, so it can't accept
 // a schedule whose runs exceed the limit.
 func TestScheduleRunSizePreflightCoversRunResult(t *testing.T) {
 	registry := task.NewTaskRegistry()
 	require.NoError(t, RegisterScheduledTasksWithDefaultVersion(registry, "v1"))
 	executor := task.NewTaskExecutor(registry).(entityExecutor)
-	input := `"` + strings.Repeat(`a"`, 256*1024) + `"`
+	// Quotes are escaped again when the input is stored in the schedule state.
+	input := `"` + strings.Repeat(`a\"`, 256*1024) + `"`
 
-	for _, tc := range []struct {
-		name string
-		tags map[string]string
-	}{
-		{name: "direct start"},
-		{name: "wrapped start", tags: map[string]string{"team": "ops"}},
-	} {
+	for _, tc := range scheduleSizeCases {
 		t.Run(tc.name, func(t *testing.T) {
 			created, err := executor.ExecuteEntity(context.Background(), scheduleCreateRequest(t, ScheduleCreationOptions{
 				ScheduleID:             "fits",
 				OrchestrationName:      "Backup",
-				OrchestrationInput:     strings.ReplaceAll(input, `a"`, `a\"`),
+				OrchestrationInput:     input,
 				Interval:               time.Hour,
 				StartAt:                time.Now().Add(-time.Minute),
 				StartImmediatelyIfLate: true,
@@ -175,12 +256,11 @@ func TestScheduleRunSizePreflightCoversRunResult(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(created.EntityState.GetValue()), &state))
 
 			ran := runScheduleBatch(t, context.Background(), executor, "fits", created.EntityState)
-			require.NotNil(t, ran.Actions[0].GetStartNewOrchestration())
-			projected, err := scheduleRunResultSize(&task.EntityContext{}, state, "v1")
+			projected, err := scheduleRunResult(&task.EntityContext{}, state, "v1")
 			require.NoError(t, err)
-			actual := proto.Size(ran)
-			require.GreaterOrEqual(t, projected, actual)
-			require.Less(t, projected-actual, 256)
+			projectedSize, actual := proto.Size(projected), proto.Size(ran)
+			require.GreaterOrEqual(t, projectedSize, actual)
+			require.Less(t, projectedSize-actual, 256)
 		})
 	}
 }

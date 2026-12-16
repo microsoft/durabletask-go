@@ -727,7 +727,7 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 	}
 	entityCtx := dttrace.WithEntityBatch(ctx, batchTrace)
 	if w.options.largePayloads != nil {
-		entityCtx = largepayload.WithExternalization(entityCtx)
+		entityCtx = largepayload.WithExternalization(entityCtx, w.options.largePayloads)
 	}
 	entityStartedAt := time.Now()
 	result, err := executeEntitySafely(entityCtx, executor, batch)

@@ -1873,37 +1873,42 @@ func TestFailOversizedOrchestratorResponseIdentifiesOversizedAction(t *testing.T
 }
 
 func TestTaskHubGrpcWorkerMarksEntityExternalization(t *testing.T) {
+	store := payload.NewMemoryStore()
+	options := &api.LargePayloadOptions{Store: store, Resolver: store, ThresholdBytes: 3 << 20}
 	for _, tc := range []struct {
-		name    string
-		options []TaskHubGrpcWorkerOption
-		want    bool
+		name          string
+		options       []TaskHubGrpcWorkerOption
+		wantThreshold int
 	}{
 		{name: "without large payloads"},
 		{
-			name: "with large payloads",
-			options: []TaskHubGrpcWorkerOption{WithWorkerLargePayloads(&api.LargePayloadOptions{
-				Store:    payload.NewMemoryStore(),
-				Resolver: payload.NewMemoryStore(),
-			})},
-			want: true,
+			name:          "with large payloads",
+			options:       []TaskHubGrpcWorkerOption{WithWorkerLargePayloads(options)},
+			wantThreshold: 3 << 20,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := new(fakeSchedulerClient)
 			worker := newFakeWorker(t, client, tc.options...)
-			var marked *bool
+			called := false
+			var seen *api.LargePayloadOptions
 			worker.executor = &recordingExecutor{
 				executeEntity: func(ctx context.Context, _ *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
-					enabled := largepayload.ExternalizationEnabled(ctx)
-					marked = &enabled
+					called = true
+					seen = largepayload.ExternalizationOptions(ctx)
 					return &protos.EntityBatchResult{Results: []*protos.OperationResult{{
 						ResultType: &protos.OperationResult_Success{Success: &protos.OperationResultSuccess{}},
 					}}}, nil
 				},
 			}
 			worker.processEntityV2(context.Background(), client, "token", newFakeEntitySignalRequest("run", nil))
-			require.NotNil(t, marked)
-			require.Equal(t, tc.want, *marked)
+			require.True(t, called)
+			if tc.wantThreshold == 0 {
+				require.Nil(t, seen)
+				return
+			}
+			require.NotNil(t, seen)
+			require.Equal(t, tc.wantThreshold, seen.ThresholdBytes)
 		})
 	}
 }

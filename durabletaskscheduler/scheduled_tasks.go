@@ -1002,35 +1002,51 @@ const maxScheduleRunResultBytes = durabletaskclient.DefaultMaxOrchestratorComple
 // delivered. Each run saves the schedule, which retains the orchestration
 // input, and starts the target with the same input in one entity batch result,
 // so an input that fits a creation request can still exceed the message limit
-// on every run. When the worker externalizes large payloads, it moves both
-// copies out of the message instead.
+// on every run. The check projects the worker's large-payload rules onto that
+// result: payloads below the threshold stay inline, and a payload above the
+// maximum fails every run's externalization.
+//
+// This is an estimate for a run that executes alone. A batch that combines a
+// run with other operations on the same schedule carries more, and the worker
+// fails such a completion when it exceeds the limit.
 func validateScheduleRunSize(
 	ctx *task.EntityContext,
 	state scheduleState,
 	defaultVersion string,
 ) error {
-	if largepayload.ExternalizationEnabled(ctx.Context()) {
-		return nil
-	}
-	size, err := scheduleRunResultSize(ctx, state, defaultVersion)
+	result, err := scheduleRunResult(ctx, state, defaultVersion)
 	if err != nil {
 		return err
 	}
-	if size > maxScheduleRunResultBytes {
+	if err := largepayload.ProjectEntityBatchResult(
+		largepayload.ExternalizationOptions(ctx.Context()), result,
+	); err != nil {
+		if errors.Is(err, api.ErrLargePayloadTooLarge) {
+			return &ScheduleValidationError{Message: fmt.Sprintf(
+				"each run of this schedule would fail to externalize its payloads: %v", err,
+			)}
+		}
+		return err
+	}
+	if size := proto.Size(result); size > maxScheduleRunResultBytes {
 		return &ScheduleValidationError{Message: fmt.Sprintf(
 			"each run of this schedule would produce a %d-byte entity result, which exceeds the %d-byte message limit; "+
 				"the schedule stores the orchestration input and also sends it to every run, so reduce the input "+
-				"or configure large-payload externalization",
+				"or configure large-payload externalization with a threshold below the input size",
 			size, maxScheduleRunResultBytes,
 		)}
 	}
 	return nil
 }
 
-// scheduleRunResultSize measures the entity batch result that runSchedule
-// produces when a run starts the target orchestration: the updated schedule
-// state, the start action, and the signal for the next run.
-func scheduleRunResultSize(ctx *task.EntityContext, state scheduleState, defaultVersion string) (int, error) {
+// scheduleRunResult builds the entity batch result that runSchedule produces
+// when a run starts the target orchestration: the updated schedule state, the
+// start action, and the signal for the next run, before externalization.
+func scheduleRunResult(
+	ctx *task.EntityContext,
+	state scheduleState,
+	defaultVersion string,
+) (*protos.EntityBatchResult, error) {
 	config := state.ScheduleConfiguration
 	// The latest instant the schedule can represent has the longest timestamp
 	// encoding, so the measured state is never smaller than a real run's.
@@ -1039,11 +1055,11 @@ func scheduleRunResultSize(ctx *task.EntityContext, state scheduleState, default
 	state.NextRunAt = at
 	stateJSON, err := json.Marshal(state)
 	if err != nil {
-		return 0, fmt.Errorf("failed to serialize schedule state: %w", err)
+		return nil, fmt.Errorf("failed to serialize schedule state: %w", err)
 	}
 	start, err := newScheduledStart(ctx, config, at, defaultVersion)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	instanceID := start.instanceID
 	if instanceID == "" {
@@ -1052,7 +1068,7 @@ func scheduleRunResultSize(ctx *task.EntityContext, state scheduleState, default
 	}
 	token, err := ctx.SerializeInput(state.ExecutionToken)
 	if err != nil {
-		return 0, fmt.Errorf("failed to serialize schedule execution token: %w", err)
+		return nil, fmt.Errorf("failed to serialize schedule execution token: %w", err)
 	}
 	traceContext := helpers.TraceContextFromSpanContext(trace.SpanContextFromContext(ctx.Context()))
 	requestTime := timestamppb.New(at)
@@ -1097,7 +1113,7 @@ func scheduleRunResultSize(ctx *task.EntityContext, state scheduleState, default
 			RequestId: uuid.NewString(),
 		}},
 	}
-	return proto.Size(result), nil
+	return result, nil
 }
 
 func scheduledOrchestrationInstanceID(scheduleID, instanceID string, at time.Time) string {
