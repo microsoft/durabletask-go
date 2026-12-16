@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/failure"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -296,6 +298,61 @@ func TestNewAzureBlobHistoryStoreValidation(t *testing.T) {
 		AllowInsecureHTTP: true,
 	})
 	require.NoError(t, err)
+}
+
+func TestAzureBlobHistoryStoreRedactsWrappedSASFailures(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net/primary"
+	for _, operation := range []string{"create", "upload"} {
+		t.Run(operation, func(t *testing.T) {
+			store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+				ConnectionString: testConnectionString,
+				ContainerName:    "primary",
+			})
+			require.NoError(t, err)
+			requestErr := &url.Error{Op: "Put", URL: endpoint + "?sv=test&sig=synthetic", Err: context.DeadlineExceeded}
+			wrapped := fmt.Errorf("retries exhausted: %w", requestErr)
+			store.createContainerHook = func(context.Context, string) error {
+				if operation == "create" {
+					return wrapped
+				}
+				return nil
+			}
+			store.uploadBlobHook = func(context.Context, string, string, io.Reader, *blockblob.CommitBlockListOptions) error {
+				return &url.Error{Op: "Put", URL: endpoint, Err: wrapped}
+			}
+			err = store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, operation+" export")
+			var clean *url.Error
+			require.ErrorAs(t, err, &clean)
+			require.Equal(t, endpoint, clean.URL)
+			require.True(t, clean.Timeout())
+			require.Contains(t, requestErr.URL, "sig=synthetic")
+			require.NotContains(t, failure.FromError(err).String(), "synthetic")
+		})
+	}
+}
+
+func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
+		w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
+		http.Error(w, r.URL.String(), http.StatusForbidden)
+	}))
+	defer server.Close()
+	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+		ConnectionString:  "BlobEndpoint=" + server.URL + "/account;SharedAccessSignature=sv=test&sig=synthetic",
+		ContainerName:     "primary",
+		AllowInsecureHTTP: true,
+	})
+	require.NoError(t, err)
+	err = store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
+	var responseErr *azcore.ResponseError
+	require.ErrorAs(t, err, &responseErr)
+	require.Equal(t, http.StatusForbidden, responseErr.StatusCode)
+	require.Equal(t, "AuthorizationPermissionMismatch", responseErr.ErrorCode)
+	require.Empty(t, responseErr.RawResponse.Request.URL.RawQuery)
+	require.NotContains(t, failure.FromError(err).String(), "synthetic")
 }
 
 func TestAzureBlobHistoryStoreRejectsDisallowedContainers(t *testing.T) {

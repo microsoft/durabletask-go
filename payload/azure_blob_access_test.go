@@ -2,6 +2,7 @@ package payload
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -25,6 +26,7 @@ type blobAccessRecorder struct {
 	mu         sync.Mutex
 	requests   []*http.Request
 	respond    func(*http.Request) *http.Response
+	err        error
 }
 
 func (r *blobAccessRecorder) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
@@ -42,6 +44,9 @@ func (r *blobAccessRecorder) Do(req *http.Request) (*http.Response, error) {
 	r.mu.Lock()
 	r.requests = append(r.requests, req.Clone(req.Context()))
 	r.mu.Unlock()
+	if r.err != nil {
+		return nil, r.err
+	}
 	response := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Length": {"7"}},
@@ -359,6 +364,41 @@ func TestAzureBlobStoreRejectsDestinationEscapes(t *testing.T) {
 	}
 	require.Zero(t, recorder.tokenCalls.Load())
 	require.Empty(t, recorder.recorded())
+}
+
+func TestAzureBlobStoreRedactsSASAfterRetries(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net"
+	for _, operation := range []string{"create", "upload", "download"} {
+		t.Run(operation, func(t *testing.T) {
+			recorder := &blobAccessRecorder{err: errors.New("transport failed")}
+			opts := newAzureBlobClientOptions()
+			opts.Transport.(*http.Client).Transport = recorder
+			opts.Retry.MaxRetries = 1
+			opts.Retry.RetryDelay = time.Millisecond
+			store, err := newAzureBlobStore(blobAccessOptions(endpoint, "sas"), opts)
+			require.NoError(t, err)
+			if operation == "upload" {
+				store.createContainerHook = func(context.Context) error { return nil }
+			}
+			if operation == "download" {
+				_, err = store.Resolve(t.Context(), endpoint+"/mycontainer/blob")
+			} else {
+				_, err = store.Store(t.Context(), []byte("payload"))
+			}
+			require.ErrorIs(t, err, recorder.err)
+			require.ErrorContains(t, err, operation+" Azure Blob payload")
+			require.NotContains(t, err.Error(), "configured")
+			var requestErr *url.Error
+			require.ErrorAs(t, err, &requestErr)
+			require.Contains(t, requestErr.URL, endpoint+"/mycontainer")
+			require.NotContains(t, requestErr.URL, "?")
+			requests := recorder.recorded()
+			require.Len(t, requests, 2)
+			for _, req := range requests {
+				require.Equal(t, "configured", req.URL.Query().Get("sig"))
+			}
+		})
+	}
 }
 
 func TestAzureBlobStoreUploadsStayPrimary(t *testing.T) {

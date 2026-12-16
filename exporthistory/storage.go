@@ -21,6 +21,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
+	"github.com/microsoft/durabletask-go/internal/bloberrors"
 )
 
 // ExportObject is one serialized orchestration history ready to be persisted.
@@ -158,7 +159,7 @@ func NewAzureBlobHistoryStore(options AzureBlobHistoryStoreOptions) (*AzureBlobH
 		client, err = azblob.NewClient(options.AccountURL, options.Credential, clientOptions)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("create Azure Blob client: %w", err)
+		return nil, fmt.Errorf("create Azure Blob client: %w", bloberrors.Sanitize(err))
 	}
 	serviceURL, err := url.Parse(client.URL())
 	if err != nil {
@@ -227,7 +228,7 @@ func (s *AzureBlobHistoryStore) Write(ctx context.Context, object ExportObject) 
 		if bloberror.HasCode(err, bloberror.ContainerNotFound) {
 			s.forgetContainer(object.Container, init)
 		}
-		return fmt.Errorf("upload export blob %q: %w", object.Name, err)
+		return fmt.Errorf("upload export blob %q: %w", object.Name, bloberrors.Sanitize(err))
 	}
 	return nil
 }
@@ -306,7 +307,7 @@ func (s *AzureBlobHistoryStore) createContainerWithRetry(ctx context.Context, co
 			}
 			backoff = min(backoff*2, containerBeingDeletedMaxBackoff)
 		default:
-			return fmt.Errorf("create export container %q: %w", container, err)
+			return fmt.Errorf("create export container %q: %w", container, bloberrors.Sanitize(err))
 		}
 	}
 }
