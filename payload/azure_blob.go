@@ -26,6 +26,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/bloberrors"
 )
 
 const (
@@ -112,19 +113,8 @@ func NewAzureBlobStore(options AzureBlobStoreOptions) (*AzureBlobStore, error) {
 }
 
 func newAzureBlobClientOptions() *azblob.ClientOptions {
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		DisableCompression:    true,
-	}
+	transport := bloberrors.NewHTTPTransport()
+	transport.DisableCompression = true
 	return &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{
 		Retry: policy.RetryOptions{
 			MaxRetries:    8,
@@ -141,7 +131,9 @@ func newAzureBlobClientOptions() *azblob.ClientOptions {
 	}}
 }
 
-func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.ClientOptions) (*AzureBlobStore, error) {
+func newAzureBlobStore(options AzureBlobStoreOptions, opts *azblob.ClientOptions) (*AzureBlobStore, error) {
+	clientOptions := *opts
+	clientOptions.Transport = bloberrors.Transport{Base: opts.Transport}
 	container := options.Container
 	if container == "" {
 		container = "durabletask-payloads"
@@ -177,7 +169,7 @@ func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.Clie
 		err    error
 	)
 	if options.ConnectionString != "" {
-		client, err = azblob.NewClientFromConnectionString(options.ConnectionString, clientOptions)
+		client, err = azblob.NewClientFromConnectionString(options.ConnectionString, &clientOptions)
 	} else {
 		accountURL, parseErr := url.Parse(options.AccountURL)
 		if parseErr != nil || strings.ContainsAny(options.AccountURL, "?#") {
@@ -187,10 +179,10 @@ func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.Clie
 		if err != nil {
 			return nil, err
 		}
-		client, err = azblob.NewClient(accountURL.String(), options.Credential, clientOptions)
+		client, err = azblob.NewClient(accountURL.String(), options.Credential, &clientOptions)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("create Azure Blob client: %w", err)
+		return nil, fmt.Errorf("create Azure Blob client: %w", bloberrors.Sanitize(err))
 	}
 	serviceURL, err := url.Parse(client.URL())
 	if err != nil {
@@ -221,9 +213,9 @@ func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.Clie
 		if _, exists := additional[key]; exists {
 			continue
 		}
-		additionalClient, clientErr := azblob.NewClient(key, options.Credential, clientOptions)
+		additionalClient, clientErr := azblob.NewClient(key, options.Credential, &clientOptions)
 		if clientErr != nil {
-			return nil, fmt.Errorf("create additional Azure Blob client: %w", clientErr)
+			return nil, fmt.Errorf("create additional Azure Blob client: %w", bloberrors.Sanitize(clientErr))
 		}
 		additional[key] = additionalClient
 	}
@@ -303,7 +295,7 @@ func (s *AzureBlobStore) Store(ctx context.Context, payload []byte) (string, err
 			return s.blobURL(name).String(), nil
 		}
 		if attempt > 0 || !bloberror.HasCode(err, bloberror.ContainerNotFound) {
-			return "", fmt.Errorf("upload Azure Blob payload: %w", err)
+			return "", fmt.Errorf("upload Azure Blob payload: %w", bloberrors.Sanitize(err))
 		}
 		s.invalidateContainer(generation)
 	}
@@ -414,7 +406,7 @@ func (s *AzureBlobStore) download(ctx context.Context, ref azureBlobReference) (
 				ref.container,
 			)
 		}
-		return nil, fmt.Errorf("download Azure Blob payload: %w", err)
+		return nil, fmt.Errorf("download Azure Blob payload: %w", bloberrors.Sanitize(err))
 	}
 	defer response.Body.Close() //nolint:errcheck // read-only cleanup
 	if response.ContentLength != nil && *response.ContentLength > int64(s.maxPayloadBytes)*2 {
@@ -481,7 +473,7 @@ func (s *AzureBlobStore) ensureContainer(ctx context.Context) (uint64, error) {
 			// next caller retries initialization with its own context.
 			s.containerMu.Unlock()
 			close(done)
-			return 0, fmt.Errorf("create Azure Blob payload container: %w", err)
+			return 0, fmt.Errorf("create Azure Blob payload container: %w", bloberrors.Sanitize(err))
 		}
 		s.nextContainerGeneration++
 		generation := s.nextContainerGeneration
@@ -734,7 +726,7 @@ func gzipPayload(payload []byte) ([]byte, error) {
 func readBounded(reader io.Reader, max int) ([]byte, error) {
 	payload, err := io.ReadAll(io.LimitReader(reader, int64(max)+1))
 	if err != nil {
-		return nil, fmt.Errorf("read Azure Blob payload: %w", err)
+		return nil, fmt.Errorf("read Azure Blob payload: %w", bloberrors.Sanitize(err))
 	}
 	if len(payload) > max {
 		return nil, fmt.Errorf("%w: payload exceeds %d bytes", api.ErrLargePayloadTooLarge, max)
