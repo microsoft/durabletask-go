@@ -16,7 +16,10 @@
 //
 // Orchestrations run through the same worker, executor, and client code paths
 // that production workers use. To isolate an orchestrator from external
-// dependencies, register stub activities in the test's registry.
+// dependencies, register stub activities in the test's registry. To observe or
+// fail the gRPC calls that the host's worker or client makes, for example to
+// lose a reply or return a transient error, add interceptors with
+// [WithWorkerDialOptions] or [WithClientDialOptions].
 //
 // Timers use the Go runtime clock. Tests can use testing/synctest to
 // advance timers without waiting in real time.
@@ -51,6 +54,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -77,10 +81,12 @@ const maxReceiveMessageSize = 64 << 20
 type Option func(*options)
 
 type options struct {
-	logger        api.Logger
-	workerOptions []client.TaskHubGrpcWorkerOption
-	clientOptions []client.TaskHubGrpcClientOption
-	reportWarning func(message string)
+	logger            api.Logger
+	workerOptions     []client.TaskHubGrpcWorkerOption
+	clientOptions     []client.TaskHubGrpcClientOption
+	workerDialOptions []grpc.DialOption
+	clientDialOptions []grpc.DialOption
+	reportWarning     func(message string)
 }
 
 // WithLogger sets the logger used by the worker, client, and in-memory
@@ -100,6 +106,33 @@ func WithWorkerOptions(opts ...client.TaskHubGrpcWorkerOption) Option {
 // WithClientOptions adds options for the host's client, such as a data converter.
 func WithClientOptions(opts ...client.TaskHubGrpcClientOption) Option {
 	return func(o *options) { o.clientOptions = append(o.clientOptions, opts...) }
+}
+
+// WithWorkerDialOptions adds gRPC dial options to every connection that the
+// host's worker opens, including the connections that replace a stream that
+// failed, so that a test can add interceptors that observe or fail the
+// worker's calls. The host sets its own dialer and transport credentials after
+// these options, so the worker always connects to the host's service.
+//
+// The .NET in-process test host allows the same through its worker's
+// GrpcDurableTaskWorkerOptions.Interceptors, which a test adds with
+// DurableTaskTestHostOptions.ConfigureServices.
+func WithWorkerDialOptions(opts ...grpc.DialOption) Option {
+	return func(o *options) { o.workerDialOptions = append(o.workerDialOptions, opts...) }
+}
+
+// WithClientDialOptions adds gRPC dial options to the connection of the
+// host's client, which [Host.Client] returns, so that a test can add
+// interceptors that observe or fail the client's calls. The worker's
+// connections don't use them. The host sets its own dialer and transport
+// credentials after these options, so the client always connects to the
+// host's service.
+//
+// The .NET in-process test host allows the same through its client's
+// GrpcDurableTaskClientOptions.Interceptors, which a test adds with
+// DurableTaskTestHostOptions.ConfigureServices.
+func WithClientDialOptions(opts ...grpc.DialOption) Option {
+	return func(o *options) { o.clientDialOptions = append(o.clientDialOptions, opts...) }
 }
 
 // Host is an in-process Durable Task service with a running worker and a client.
@@ -162,7 +195,7 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 	go func() { _ = h.server.Serve(h.listener) }()
 
 	var err error
-	h.clientConn, err = h.dial()
+	h.clientConn, err = h.dial(o.clientDialOptions)
 	if err != nil {
 		h.stop()
 		return nil, err
@@ -170,7 +203,7 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 	h.client = client.NewTaskHubGrpcClient(h.clientConn, o.logger, o.clientOptions...)
 
 	factory := func(context.Context) (grpc.ClientConnInterface, io.Closer, error) {
-		conn, err := h.dial()
+		conn, err := h.dial(o.workerDialOptions)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -261,14 +294,18 @@ func (c *startupContext) cancelLocked(err error) {
 	close(c.done)
 }
 
-func (h *Host) dial() (*grpc.ClientConn, error) {
+// dial connects to the host's service with the caller's dial options first,
+// so that the host's dialer and transport credentials take precedence.
+func (h *Host) dial(callerOptions []grpc.DialOption) (*grpc.ClientConn, error) {
 	conn, err := grpc.NewClient(
 		"passthrough:///durabletasktest",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return h.listener.DialContext(ctx)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxReceiveMessageSize)),
+		append(slices.Clone(callerOptions),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return h.listener.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxReceiveMessageSize)),
+		)...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create in-memory connection: %w", err)

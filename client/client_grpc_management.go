@@ -25,7 +25,9 @@ func (c *TaskHubGrpcClient) GetOrchestrationHistory(
 	query api.HistoryQuery,
 ) (*api.OrchestrationHistory, error) {
 	return historyconv.Collect(id, query, func(handler api.HistoryEventHandler) error {
-		return c.StreamOrchestrationHistory(ctx, id, query, handler)
+		// Collect checks execution identity itself, in its own order with the
+		// event and byte limits.
+		return c.streamOrchestrationHistory(ctx, id, query, handler, false)
 	})
 }
 
@@ -34,6 +36,16 @@ func (c *TaskHubGrpcClient) StreamOrchestrationHistory(
 	id api.InstanceID,
 	query api.HistoryQuery,
 	handler api.HistoryEventHandler,
+) error {
+	return c.streamOrchestrationHistory(ctx, id, query, handler, true)
+}
+
+func (c *TaskHubGrpcClient) streamOrchestrationHistory(
+	ctx context.Context,
+	id api.InstanceID,
+	query api.HistoryQuery,
+	handler api.HistoryEventHandler,
+	pin bool,
 ) error {
 	normalized, err := historyconv.NormalizeStreamRequest(id, query, handler)
 	if err != nil {
@@ -49,17 +61,39 @@ func (c *TaskHubGrpcClient) StreamOrchestrationHistory(
 
 	streamContext, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	converter := historyconv.New(c.converter)
+	eventCount := 0
+	deliver := func(event *protos.HistoryEvent) error {
+		if err := largepayload.TransformHistoryEvent(streamContext, c.largePayloads, event, false); err != nil {
+			return fmt.Errorf("failed to hydrate orchestration history event %d: %w", eventCount, err)
+		}
+		converted, err := converter.Convert(event)
+		if err != nil {
+			return fmt.Errorf("failed to convert orchestration history event %d: %w", eventCount, err)
+		}
+		if err := handler(converted); err != nil {
+			return err
+		}
+		eventCount++
+		return nil
+	}
+	process, finish := deliver, func() error { return nil }
+	if pin {
+		// Pin raw events so that no payload of another execution is hydrated.
+		if process, finish, err = historyconv.PinExecution(normalized, deliver); err != nil {
+			return err
+		}
+	}
+
 	stream, err := c.client.StreamInstanceHistory(streamContext, request)
 	if err != nil {
 		return clientRPCError(ctx, "failed to stream orchestration history", err)
 	}
-
-	converter := historyconv.New(c.converter)
-	eventCount := 0
 	for {
 		chunk, recvErr := stream.Recv()
 		if errors.Is(recvErr, io.EOF) {
-			return nil
+			return finish()
 		}
 		if recvErr != nil {
 			return clientRPCError(ctx, "failed to stream orchestration history", recvErr)
@@ -68,17 +102,9 @@ func (c *TaskHubGrpcClient) StreamOrchestrationHistory(
 			return errors.New("failed to stream orchestration history: received a nil history chunk")
 		}
 		for _, event := range chunk.GetEvents() {
-			if err := largepayload.TransformHistoryEvent(streamContext, c.largePayloads, event, false); err != nil {
-				return fmt.Errorf("failed to hydrate orchestration history event %d: %w", eventCount, err)
-			}
-			converted, err := converter.Convert(event)
-			if err != nil {
-				return fmt.Errorf("failed to convert orchestration history event %d: %w", eventCount, err)
-			}
-			if err := handler(converted); err != nil {
+			if err := process(event); err != nil {
 				return err
 			}
-			eventCount++
 		}
 	}
 }

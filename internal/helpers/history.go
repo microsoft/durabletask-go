@@ -2,6 +2,9 @@ package helpers
 
 import (
 	"encoding/hex"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -415,12 +418,24 @@ func NewCompleteOrchestrationAction(
 	}
 }
 
+const runtimeStatusPrefix = "ORCHESTRATION_STATUS_"
+
+// ToRuntimeStatusString returns the status name without its enum prefix, such
+// as "COMPLETED". A status unknown to this SDK is rendered as its decimal value.
 func ToRuntimeStatusString(status protos.OrchestrationStatus) string {
-	name := protos.OrchestrationStatus_name[int32(status)]
-	return name[len("ORCHESTRATION_STATUS_"):]
+	return strings.TrimPrefix(status.String(), runtimeStatusPrefix)
 }
 
-func FromRuntimeStatusString(status string) protos.OrchestrationStatus {
-	runtimeStatus := "ORCHESTRATION_STATUS_" + status
-	return protos.OrchestrationStatus(protos.OrchestrationStatus_value[runtimeStatus])
+// FromRuntimeStatusString parses a string produced by ToRuntimeStatusString.
+// Decimal values are accepted whether or not they are known, so JSON written
+// before a status was added to this SDK stays readable after it is added.
+// Unrecognized names return an error rather than a default status.
+func FromRuntimeStatusString(status string) (protos.OrchestrationStatus, error) {
+	if value, ok := protos.OrchestrationStatus_value[runtimeStatusPrefix+status]; ok {
+		return protos.OrchestrationStatus(value), nil
+	}
+	if value, err := strconv.ParseInt(status, 10, 32); err == nil {
+		return protos.OrchestrationStatus(value), nil
+	}
+	return 0, fmt.Errorf("unknown orchestration runtime status %q", status)
 }

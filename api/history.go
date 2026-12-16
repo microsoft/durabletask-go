@@ -60,19 +60,24 @@ const (
 // HistoryQuery configures an orchestration history read.
 type HistoryQuery struct {
 	// ExecutionID selects a specific execution. Empty selects the service's
-	// current execution. GetOrchestrationHistory verifies a nonempty selection
-	// against ExecutionStarted events and rejects missing or conflicting IDs
-	// with an error that wraps ErrHistoryExecutionMismatch, so a successful
-	// read returns only the requested execution's history. Whether the history
+	// current execution. GetOrchestrationHistory and StreamOrchestrationHistory
+	// verify a nonempty selection against ExecutionStarted events and reject
+	// missing or conflicting IDs with an error that wraps
+	// ErrHistoryExecutionMismatch, so a successful read returns only the
+	// requested execution's history. A pinned stream holds the events before
+	// the first ExecutionStarted event until it confirms the execution, so its
+	// handler never receives another execution's events. Whether the history
 	// of an earlier execution can still be read depends on the backend.
 	ExecutionID string
-	// MaxEvents bounds the buffered GetOrchestrationHistory result. It is
-	// validated but ignored by StreamOrchestrationHistory, which does not retain
-	// events. Zero uses DefaultHistoryMaxEvents.
+	// MaxEvents bounds the buffered GetOrchestrationHistory result.
+	// StreamOrchestrationHistory, which does not retain events, applies it
+	// only to the events a pinned stream holds before its first
+	// ExecutionStarted event. Zero uses DefaultHistoryMaxEvents.
 	MaxEvents int
 	// MaxBytes bounds the approximate in-memory size of the buffered
-	// GetOrchestrationHistory result. It is ignored by
-	// StreamOrchestrationHistory. Zero uses DefaultHistoryMaxBytes.
+	// GetOrchestrationHistory result. StreamOrchestrationHistory applies it
+	// only to the serialized size of the events a pinned stream holds before
+	// its first ExecutionStarted event. Zero uses DefaultHistoryMaxBytes.
 	MaxBytes int
 }
 

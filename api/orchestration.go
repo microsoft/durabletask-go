@@ -378,9 +378,13 @@ func (m *OrchestrationMetadata) UnmarshalJSON(data []byte) error {
 	if payload.LastUpdatedAt == nil {
 		return errors.New("missing 'lastUpdatedAt' field")
 	}
+	runtimeStatus, err := helpers.FromRuntimeStatusString(*payload.Status)
+	if err != nil {
+		return fmt.Errorf("invalid 'status' field: %w", err)
+	}
 	m.InstanceID = *payload.InstanceID
 	m.Name = *payload.Name
-	m.RuntimeStatus = helpers.FromRuntimeStatusString(*payload.Status)
+	m.RuntimeStatus = runtimeStatus
 	m.CreatedAt = *payload.CreatedAt
 	m.LastUpdatedAt = *payload.LastUpdatedAt
 	m.Version = payload.Version
