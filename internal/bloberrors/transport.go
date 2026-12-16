@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -62,7 +63,15 @@ func (t Transport) Do(req *http.Request) (*http.Response, error) {
 }
 
 func signed(req *http.Request) bool {
-	return req != nil && req.URL != nil && req.URL.Query().Has("sig")
+	if req == nil || req.URL == nil {
+		return false
+	}
+	for key := range req.URL.Query() {
+		if strings.EqualFold(key, "sig") {
+			return true
+		}
+	}
+	return false
 }
 
 // Match azblob's Download and Create/Upload/StageBlock/CommitBlockList clients.

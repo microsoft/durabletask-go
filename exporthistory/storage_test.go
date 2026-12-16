@@ -339,12 +339,12 @@ func TestAzureBlobHistoryStoreRedactsWrappedSASFailures(t *testing.T) {
 	}
 }
 
-func newSignedHistoryStore(t *testing.T, handler http.HandlerFunc) *AzureBlobHistoryStore {
+func newSignedHistoryStore(t *testing.T, signatureKey string, handler http.HandlerFunc) *AzureBlobHistoryStore {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
-		ConnectionString:  "BlobEndpoint=" + server.URL + "/account;SharedAccessSignature=sv=test&sig=synthetic",
+		ConnectionString:  "BlobEndpoint=" + server.URL + "/account;SharedAccessSignature=sv=test&" + signatureKey + "=synthetic",
 		ContainerName:     "primary",
 		AllowInsecureHTTP: true,
 	})
@@ -353,11 +353,20 @@ func newSignedHistoryStore(t *testing.T, handler http.HandlerFunc) *AzureBlobHis
 }
 
 func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
+	for _, key := range []string{"sig", "Sig", "SIG"} {
+		t.Run(key, func(t *testing.T) {
+			checkRedactedSASResponse(t, key)
+		})
+	}
+}
+
+func checkRedactedSASResponse(t *testing.T, key string) {
+	t.Helper()
 	var logs strings.Builder
 	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
 	t.Cleanup(func() { azlog.SetListener(nil) })
-	store := newSignedHistoryStore(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
+	store := newSignedHistoryStore(t, key, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "synthetic", r.URL.Query().Get(key))
 		w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
 		w.Header().Set("x-ms-request-id", "test-request")
 		w.Header().Set("Retry-After", "15")
@@ -386,7 +395,7 @@ func TestAzureBlobHistoryStoreRedactsUnexpectedOK(t *testing.T) {
 		}
 	})
 	t.Cleanup(func() { azlog.SetListener(nil) })
-	store := newSignedHistoryStore(t, func(w http.ResponseWriter, r *http.Request) {
+	store := newSignedHistoryStore(t, "sig", func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
 		http.Error(w, r.RequestURI, http.StatusOK)
 	})
@@ -408,7 +417,7 @@ func TestAzureBlobHistoryStoreRedactsRedirectFailures(t *testing.T) {
 				}
 			})
 			t.Cleanup(func() { azlog.SetListener(nil) })
-			store := newSignedHistoryStore(t, func(w http.ResponseWriter, r *http.Request) {
+			store := newSignedHistoryStore(t, "sig", func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/redirected" {
 					assert.Equal(t, "redirect-marker", r.URL.Query().Get("sig"))
 					panic(http.ErrAbortHandler)
@@ -439,7 +448,7 @@ func TestAzureBlobHistoryStoreKeepsRetryAfterOnTruncatedBody(t *testing.T) {
 	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
 	t.Cleanup(func() { azlog.SetListener(nil) })
 	var requests atomic.Int32
-	store := newSignedHistoryStore(t, func(w http.ResponseWriter, _ *http.Request) {
+	store := newSignedHistoryStore(t, "sig", func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
 		w.Header().Set("Retry-After", "15")
 		w.Header().Set("Content-Length", "100")
