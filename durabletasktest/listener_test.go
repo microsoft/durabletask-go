@@ -171,6 +171,54 @@ func TestHostWithoutARegistryNeedsAListener(t *testing.T) {
 	require.ErrorContains(t, err, "task registry is required")
 }
 
+func TestNewHostWithoutARegistryFailsWhenTheServiceDoesNotAnswer(t *testing.T) {
+	// A host's worker fails to start when the service doesn't answer it. A
+	// host without a registry runs none and sends the Hello itself: given a
+	// listener that is already closed, it serves nothing, and NewHost fails
+	// instead of returning it.
+	listener := listenTCP(t)
+	require.NoError(t, listener.Close())
+	_, err := durabletasktest.NewHost(t.Context(), nil, durabletasktest.WithListener(listener))
+	require.ErrorContains(t, err, "did not answer a Hello on its listener")
+}
+
+// stallingListener accepts connections but serves none of them: Accept holds
+// the first connection it accepts, after calling accepted, until the listener
+// is closed.
+type stallingListener struct {
+	net.Listener
+	accepted  func()
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *stallingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.accepted()
+	<-l.closed
+	_ = conn.Close()
+	return nil, net.ErrClosed
+}
+
+func (l *stallingListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return l.Listener.Close()
+}
+
+func TestNewHostWithoutARegistryReturnsTheContextsErrorWhenItEndsDuringTheHello(t *testing.T) {
+	// The Hello's connection is accepted but never served, and the context
+	// ends once it is accepted, while the Hello waits for an answer.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	listener := &stallingListener{Listener: listenTCP(t), accepted: cancel, closed: make(chan struct{})}
+	_, err := durabletasktest.NewHost(ctx, nil, durabletasktest.WithListener(listener))
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "did not answer a Hello on its listener")
+}
+
 func TestWorkersBesideTheHostsOwnTakeTheWorkTheirFiltersSelect(t *testing.T) {
 	// The orchestrator is registered only on the host's worker and the
 	// activity only on the outside worker. With work-item filters on both, each

@@ -61,16 +61,22 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/microsoft/durabletask-go/api"
 	"github.com/microsoft/durabletask-go/client"
 	"github.com/microsoft/durabletask-go/internal/inmemory"
+	"github.com/microsoft/durabletask-go/internal/protos"
 	"github.com/microsoft/durabletask-go/task"
 )
 
 const bufferSize = 64 << 10
 
 const defaultCloseTimeout = 5 * time.Second
+
+// defaultHelloTimeout is the worker's default Hello timeout, which also bounds
+// the Hello of a host that runs no worker.
+const defaultHelloTimeout = 30 * time.Second
 
 // maxReceiveMessageSize matches the default receive limit of DTS connections.
 // Like them, the host's connections set no send limit.
@@ -187,7 +193,9 @@ func New(tb testing.TB, registry *task.TaskRegistry, opts ...Option) *Host {
 // The registry can be nil only with [WithListener]. The host then serves only
 // the service and runs no worker: workers that connect to [Host.Address] run
 // the orchestrations, activities, and entities, and [Host.Client] schedules
-// and manages them.
+// and manages them. With no worker of its own, whose start fails when the
+// service doesn't answer, NewHost returns only once the service answers a
+// Hello on the listener.
 func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (*Host, error) {
 	o := options{logger: api.NewSlogLogger(slog.New(slog.DiscardHandler))}
 	for _, configure := range opts {
@@ -238,6 +246,10 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 	}
 	h.client = client.NewTaskHubGrpcClient(h.clientConn, o.logger, o.clientOptions...)
 	if registry == nil {
+		if err := h.hello(ctx); err != nil {
+			h.stop()
+			return nil, err
+		}
 		return h, nil
 	}
 	if err := h.startWorker(ctx, registry, o.logger, o.workerOptions); err != nil {
@@ -245,6 +257,24 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 		return nil, err
 	}
 	return h, nil
+}
+
+// hello sends the service the Hello that a worker sends when it starts, for a
+// host that runs no worker: a host whose service doesn't answer, such as one
+// given a listener that was closed before NewHost served on it, would
+// otherwise start and serve nothing. ctx and the worker's default Hello
+// timeout bound it; once ctx has ended, the error wraps ctx's.
+func (h *Host) hello(ctx context.Context) error {
+	helloCtx, cancel := context.WithTimeout(ctx, defaultHelloTimeout)
+	defer cancel()
+	_, err := protos.NewTaskHubSidecarServiceClient(h.clientConn).Hello(helloCtx, &emptypb.Empty{})
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	return fmt.Errorf("the test host's service did not answer a Hello on its listener: %w", err)
 }
 
 // startWorker starts the host's worker for the registry. If it fails, it
