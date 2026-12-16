@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/microsoft/durabletask-go/api"
 )
 
 // Older Storage responses can supply the error code only in the body.
@@ -109,8 +110,32 @@ func sanitize(err error) (error, bool) {
 		}
 	case interface{ Unwrap() error }:
 		if cause, changed := sanitize(e.Unwrap()); changed {
-			return cause, true
+			// The outermost wrapper's tree already answers for every wrapper below it.
+			if inner, ok := cause.(*redacted); ok { //nolint:errorlint // Collapse directly nested stand-ins only.
+				cause = inner.cause
+			}
+			return &redacted{cause: cause, orig: err}, true
 		}
 	}
 	return err, false
+}
+
+// redacted stands in for a wrapper whose text and chain embed a signed URL.
+// It answers errors.Is and the non-retriable marker from the original tree,
+// which it never prints or returns. errors.As is deliberately not forwarded:
+// it would hand back the unsanitized wrapper.
+type redacted struct {
+	cause error
+	orig  error
+}
+
+func (e *redacted) Error() string { return e.cause.Error() }
+
+func (e *redacted) Unwrap() error { return e.cause }
+
+func (e *redacted) Is(target error) bool { return errors.Is(e.orig, target) }
+
+func (e *redacted) NonRetriable() bool {
+	marker, ok := errors.AsType[api.NonRetriable](e.orig)
+	return ok && marker.NonRetriable()
 }

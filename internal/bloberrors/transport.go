@@ -1,6 +1,7 @@
 package bloberrors
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -44,15 +45,20 @@ func (t Transport) Do(req *http.Request) (*http.Response, error) {
 	if !signed(req) && !signed(resp.Request) {
 		return resp, nil
 	}
-	body, err := runtime.Payload(resp)
-	if err != nil {
-		return nil, Sanitize(err)
-	}
+	body, readErr := runtime.Payload(resp)
 	code := resp.Header.Get("x-ms-error-code")
 	if code == "" {
 		code = responseCode(body)
 	}
-	return safeResponse(resp, req, code), nil
+	safe := safeResponse(resp, req, code)
+	if readErr != nil {
+		// Returning only the error would hide Retry-After from the SDK. Keep the
+		// response and let its body-download policy report the read failure.
+		unread, failed := io.Pipe()
+		_ = failed.CloseWithError(Sanitize(readErr))
+		safe.Body = unread
+	}
+	return safe, nil
 }
 
 func signed(req *http.Request) bool {

@@ -312,23 +312,27 @@ func TestAzureBlobHistoryStoreRedactsWrappedSASFailures(t *testing.T) {
 			})
 			require.NoError(t, err)
 			requestErr := &url.Error{Op: "Put", URL: endpoint + "?sv=test&sig=synthetic", Err: context.DeadlineExceeded}
-			wrapped := fmt.Errorf("retries exhausted: %w", requestErr)
+			source := fmt.Errorf("retries exhausted: %w", requestErr)
+			if operation == "upload" {
+				source = &url.Error{Op: "Put", URL: endpoint, Err: source}
+			}
 			store.createContainerHook = func(context.Context, string) error {
 				if operation == "create" {
-					return wrapped
+					return source
 				}
 				return nil
 			}
 			store.uploadBlobHook = func(context.Context, string, string, io.Reader, *blockblob.CommitBlockListOptions) error {
-				return &url.Error{Op: "Put", URL: endpoint, Err: wrapped}
+				return source
 			}
 			err = store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.ErrorContains(t, err, operation+" export")
-			var clean *url.Error
+			var original, clean *url.Error
+			require.ErrorAs(t, source, &original)
 			require.ErrorAs(t, err, &clean)
 			require.Equal(t, endpoint, clean.URL)
-			require.True(t, clean.Timeout())
+			require.Equal(t, original.Timeout(), clean.Timeout(), "sanitizing must not change the timeout classification")
 			require.Contains(t, requestErr.URL, "sig=synthetic")
 			require.NotContains(t, failure.FromError(err).String(), "synthetic")
 		})
@@ -428,6 +432,61 @@ func TestAzureBlobHistoryStoreRedactsRedirectFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAzureBlobHistoryStoreKeepsRetryAfterOnTruncatedBody(t *testing.T) {
+	var logs strings.Builder
+	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
+	t.Cleanup(func() { azlog.SetListener(nil) })
+	var requests atomic.Int32
+	store := newSignedHistoryStore(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "15")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("partial"))
+	})
+	var captured *http.Response
+	ctx := policy.WithCaptureResponse(t.Context(), &captured)
+	ctx = policy.WithRetryOptions(ctx, policy.RetryOptions{
+		MaxRetries:    1,
+		RetryDelay:    time.Millisecond,
+		MaxRetryDelay: 10 * time.Second,
+	})
+	err := store.Write(ctx, ExportObject{Container: "primary", Name: "history.json"})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NotContains(t, failure.FromError(err).String(), "synthetic")
+	require.Contains(t, logs.String(), "unexpected EOF")
+	require.NotContains(t, logs.String(), "synthetic")
+	require.NotNil(t, captured)
+	require.Equal(t, "15", captured.Header.Get("Retry-After"))
+	require.Empty(t, captured.Request.URL.RawQuery)
+	require.Equal(t, int32(1), requests.Load(), "a Retry-After beyond MaxRetryDelay must stop the SDK's own backoff")
+}
+
+type nonRetriableError struct{ error }
+
+func (e nonRetriableError) Unwrap() error    { return e.error }
+func (nonRetriableError) NonRetriable() bool { return true }
+
+func TestAzureBlobHistoryStoreKeepsReaderErrorClassification(t *testing.T) {
+	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
+		ConnectionString: testConnectionString,
+		ContainerName:    "primary",
+	})
+	require.NoError(t, err)
+	store.createContainerHook = func(context.Context, string) error { return nil }
+	signed := &url.Error{Op: "Get", URL: "https://example.invalid/history?sig=synthetic", Err: io.ErrUnexpectedEOF}
+	err = store.Write(t.Context(), ExportObject{
+		Container: "primary",
+		Name:      "history.json",
+		Content:   iotest.ErrReader(api.WrapInvalidArgument(nonRetriableError{signed})),
+	})
+	require.ErrorIs(t, err, api.ErrInvalidArgument)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	details := failure.FromError(err)
+	require.True(t, details.GetIsNonRetriable())
+	require.NotContains(t, details.String(), "synthetic")
 }
 
 func TestAzureBlobHistoryStoreRedactsJoinedReaderErrors(t *testing.T) {
