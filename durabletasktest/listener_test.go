@@ -2,6 +2,7 @@ package durabletasktest_test
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/microsoft/durabletask-go/api"
 	"github.com/microsoft/durabletask-go/client"
@@ -112,8 +114,9 @@ func TestHostClosesTheListenerItIsGiven(t *testing.T) {
 
 func TestNewHostClosesTheListenerWhenItFails(t *testing.T) {
 	listener := listenToClose(t)
-	_, err := durabletasktest.NewHost(t.Context(), nil, durabletasktest.WithListener(listener))
-	require.Error(t, err)
+	_, err := durabletasktest.NewHost(t.Context(), greetingRegistry(t), durabletasktest.WithListener(listener),
+		durabletasktest.WithWorkerOptions(client.WithWorkerCompletionConnections(0)))
+	require.ErrorContains(t, err, "failed to create worker")
 	_, err = listener.Accept()
 	require.ErrorIs(t, err, net.ErrClosed)
 
@@ -124,4 +127,97 @@ func TestNewHostClosesTheListenerWhenItFails(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = listener.Accept()
 	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+// startOutsideWorker runs a worker for registry that connects to address, as a
+// worker in another process would, and stops it when the test ends.
+func startOutsideWorker(t *testing.T, address string, registry *task.TaskRegistry, opts ...client.TaskHubGrpcWorkerOption) {
+	t.Helper()
+	factory := func(context.Context) (grpc.ClientConnInterface, io.Closer, error) {
+		conn, err := grpc.NewClient(address,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
+		if err != nil {
+			return nil, nil, err
+		}
+		return conn, conn, nil
+	}
+	worker, err := client.NewTaskHubGrpcWorkerWithConnectionFactory(factory, registry,
+		api.NewSlogLogger(slog.New(slog.DiscardHandler)), opts...)
+	require.NoError(t, err)
+	require.NoError(t, worker.Start(t.Context()))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, worker.Shutdown(ctx))
+	})
+}
+
+func TestHostWithoutARegistryServesOnlyTheService(t *testing.T) {
+	host := durabletasktest.New(t, nil, durabletasktest.WithListener(listenTCP(t)))
+	// The host runs no worker, so the outside worker takes every work item. A
+	// worker of the host's own, which would have none of these registrations,
+	// would fail some of them.
+	startOutsideWorker(t, host.Address(), greetingRegistry(t))
+	for range 20 {
+		metadata := run(t, host, "Greeting")
+		require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+		require.Equal(t, `"Hello, listener!"`, metadata.SerializedOutput)
+	}
+}
+
+func TestHostWithoutARegistryNeedsAListener(t *testing.T) {
+	_, err := durabletasktest.NewHost(t.Context(), nil)
+	require.ErrorContains(t, err, "task registry is required")
+}
+
+func TestWorkersBesideTheHostsOwnTakeTheWorkTheirFiltersSelect(t *testing.T) {
+	// The orchestrator is registered only on the host's worker and the
+	// activity only on the outside worker. With work-item filters on both, each
+	// worker receives only the work items it has registered.
+	orchestrations := task.NewTaskRegistry()
+	require.NoError(t, orchestrations.AddOrchestratorN("Greeting", func(ctx *task.OrchestrationContext) (any, error) {
+		var greeting string
+		err := ctx.CallActivity("SayHello", task.WithActivityInput("listener")).Await(&greeting)
+		return greeting, err
+	}))
+	activities := task.NewTaskRegistry()
+	require.NoError(t, activities.AddActivityN("SayHello", func(ctx task.ActivityContext) (any, error) {
+		var name string
+		if err := ctx.GetInput(&name); err != nil {
+			return nil, err
+		}
+		return "Hello, " + name + "!", nil
+	}))
+	host := durabletasktest.New(t, orchestrations, durabletasktest.WithListener(listenTCP(t)),
+		durabletasktest.WithWorkerOptions(client.WithAutoWorkItemFilters()))
+	startOutsideWorker(t, host.Address(), activities, client.WithAutoWorkItemFilters())
+	for range 20 {
+		metadata := run(t, host, "Greeting")
+		require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+		require.Equal(t, `"Hello, listener!"`, metadata.SerializedOutput)
+	}
+}
+
+func TestNewHostRefusesAListenerItCannotDial(t *testing.T) {
+	// The host dials the listener's address with a net.Dialer, which can't
+	// reach a bufconn listener, so NewHost fails at once instead of waiting
+	// for its context to end.
+	listener := bufconn.Listen(1 << 10)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err := durabletasktest.NewHost(ctx, greetingRegistry(t), durabletasktest.WithListener(listener))
+	require.ErrorContains(t, err, `listener network "bufconn" is not supported`)
+	_, err = listener.Dial()
+	require.Error(t, err, "NewHost should close the listener that it refuses")
+}
+
+func TestWithListenerGivenTwiceUsesOnlyTheLastListener(t *testing.T) {
+	first, last := listenTCP(t), listenTCP(t)
+	host := durabletasktest.New(t, greetingRegistry(t), durabletasktest.WithListener(first), durabletasktest.WithListener(last))
+	require.Equal(t, last.Addr().String(), host.Address())
+	metadata := run(t, host, "Greeting")
+	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
+	// The host neither serves on nor closes the first listener.
+	require.NoError(t, first.Close())
 }

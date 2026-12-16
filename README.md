@@ -782,7 +782,7 @@ For more information, read the [export history guide](./exporthistory/README.md)
 
 ## Testing orchestrations
 
-The `durabletasktest` package runs your orchestrations, activities, and entities in your test process. It starts an in-memory Durable Task service, a worker for your registry, and a connected client. The parts talk over an in-memory gRPC transport, so the test needs no emulator, network port, or Azure resource. The worker, executor, and client are the same code that runs against DTS.
+The `durabletasktest` package runs your orchestrations, activities, and entities in your test process. It starts an in-memory Durable Task service, a worker for your registry, and a connected client. By default the parts talk over an in-memory gRPC transport, so the test needs no emulator, network port, or Azure resource. The worker, executor, and client are the same code that runs against DTS.
 
 ```go
 func TestGreeting(t *testing.T) {
@@ -802,6 +802,8 @@ func TestGreeting(t *testing.T) {
 ```
 
 To isolate an orchestration from its dependencies, register stub activities and sub-orchestrators in the test registry. You can use the client to raise events, suspend, resume, terminate, restart, rewind, query, and purge instances, and read history. Register entities in the same registry to test entity calls, signals, and critical sections. You can use the client to signal, get, query, and clean entities.
+
+To connect a client or worker of the test's own, for example one with gRPC interceptors, or a worker in another process, give the host a TCP or Unix socket listener with `durabletasktest.WithListener`, such as one from `net.Listen("tcp", "127.0.0.1:0")`, and connect to `host.Address()`. With a nil registry, the host serves only the service and runs no worker of its own, so the workers that connect to it take all the work. Otherwise the host's worker accepts every work item by default, and a worker outside the host fails the work items it hasn't registered, so give both workers `client.WithAutoWorkItemFilters()`; `durabletasktest.WithWorkerOptions` passes it to the host's worker. Connections are plaintext. The host's own connections accept responses of up to 64 MiB; a client or worker that the test dials itself should set the same limit with `grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64 << 20))`.
 
 `RewindInstance` enqueues recovery of a failed orchestration, preserving successful work and recursively recovering failed sub-orchestrations. Wait for completion to observe recovery. Outstanding timers retain their deadlines, and activities can run again if their results are unavailable. Purged children without retained results are recreated from their recorded inputs without their previous history; conflicting child IDs prevent rewind. Histories without a committed execution start (including an oversized initial work item) cannot be rewound. The same worker [history-safety limitations](./durabletaskscheduler/README.md#rewind) apply.
 

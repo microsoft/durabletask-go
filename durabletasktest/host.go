@@ -5,8 +5,10 @@
 // connected to the same service. Communication uses an in-memory gRPC
 // transport, so no network ports or external services are required. A test
 // that needs a network address, for a worker in another process or for its
-// own client with interceptors or other dial options, gives the host a
-// listener with [WithListener] and connects to [Host.Address].
+// own client or worker with interceptors or other dial options, gives the
+// host a listener with [WithListener] and connects to [Host.Address]. Given a
+// listener and no registry, the host serves only the service and runs no
+// worker of its own, so the workers that connect to it take all the work.
 //
 //	registry := task.NewTaskRegistry()
 //	registry.AddOrchestratorN("Greeting", greeting)
@@ -106,19 +108,43 @@ func WithClientOptions(opts ...client.TaskHubGrpcClientOption) Option {
 // WithListener serves the host's in-memory service on listener instead of
 // the in-memory transport, so that clients and workers outside the host can
 // connect to [Host.Address]: a worker in another process, or a test's own
-// client with interceptors or other dial options. The host's own client and
-// worker connect through the listener too. Connections are plaintext gRPC,
-// as on the in-memory transport. The host takes ownership of the listener: it
-// closes it when the host closes, or when [NewHost] fails.
+// client or worker with interceptors or other dial options. The host's own
+// client and worker connect through the listener too: they dial its address
+// with a [net.Dialer], so it must be a TCP or Unix socket listener, and
+// [NewHost] returns an error for a listener of another network, such as
+// bufconn's. The host takes ownership of the listener: it closes it when the
+// host closes, or when [NewHost] fails. If WithListener is given more than
+// once, the host uses only the last listener, and it neither serves on nor
+// closes the others.
+//
+// Connections are plaintext gRPC, as on the in-memory transport, so bind a
+// loopback address, as net.Listen("tcp", "127.0.0.1:0") does. A wildcard bind
+// such as ":0" reports an address such as "[::]:port", which Go clients dial
+// but clients in other SDKs and tools may not. The host's own connections
+// accept responses of up to 64 MiB, as DTS connections do; a client or worker
+// that a test dials itself gets gRPC's 4 MiB default unless it sets
+// grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64 << 20)), so large
+// responses, such as history reads, can fail on it.
+//
+// When [NewHost] is given a registry, the host also runs its own worker,
+// which by default accepts every work item. A worker outside the host then
+// competes with it, and whichever of the two lacks a work item's
+// registration fails it. Either give the host a nil registry, so that it
+// serves only the service and runs no worker, or give both workers work-item
+// filters with [client.WithAutoWorkItemFilters], through [WithWorkerOptions]
+// for the host's worker.
 //
 // The .NET SDK's in-process test host always serves on a local TCP port,
-// which DurableTaskTestHostOptions.Port chooses; this host uses the
-// in-memory transport unless it is given a listener.
+// which DurableTaskTestHostOptions.Port chooses, and always runs its own
+// worker. This host uses the in-memory transport unless it is given a
+// listener, and with a listener and no registry it serves only the service,
+// as the Python SDK's create_test_backend does.
 func WithListener(listener net.Listener) Option {
 	return func(o *options) { o.listener = listener }
 }
 
-// Host is an in-process Durable Task service with a running worker and a client.
+// Host is an in-process Durable Task service with a client and, unless it
+// serves only the service, a running worker.
 type Host struct {
 	backend  *inmemory.Server
 	server   *grpc.Server
@@ -135,6 +161,7 @@ type Host struct {
 // New starts a [Host] for a test and closes it when the test and its subtests finish.
 // It stops the test with [testing.TB.Fatal] if the host can't start. The host
 // also reports entity signals that the service drops with [testing.TB.Log].
+// As with [NewHost], the registry can be nil only with [WithListener].
 func New(tb testing.TB, registry *task.TaskRegistry, opts ...Option) *Host {
 	tb.Helper()
 	logDroppedSignals := func(o *options) {
@@ -156,14 +183,24 @@ func New(tb testing.TB, registry *task.TaskRegistry, opts ...Option) *Host {
 
 // NewHost starts an in-memory service and a worker for the registry. Call
 // [Host.Close] to stop it. ctx bounds startup only.
+//
+// The registry can be nil only with [WithListener]. The host then serves only
+// the service and runs no worker: workers that connect to [Host.Address] run
+// the orchestrations, activities, and entities, and [Host.Client] schedules
+// and manages them.
 func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (*Host, error) {
 	o := options{logger: api.NewSlogLogger(slog.New(slog.DiscardHandler))}
 	for _, configure := range opts {
 		configure(&o)
 	}
-	if registry == nil {
-		closeListener(o.listener)
-		return nil, errors.New("task registry is required")
+	if registry == nil && o.listener == nil {
+		return nil, errors.New("task registry is required unless the host is given a listener")
+	}
+	if o.listener != nil {
+		if network := o.listener.Addr().Network(); !dialable(network) {
+			closeListener(o.listener)
+			return nil, fmt.Errorf("listener network %q is not supported: the host dials the listener's address, so it must be a TCP or Unix socket listener", network)
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -200,7 +237,19 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 		return nil, err
 	}
 	h.client = client.NewTaskHubGrpcClient(h.clientConn, o.logger, o.clientOptions...)
+	if registry == nil {
+		return h, nil
+	}
+	if err := h.startWorker(ctx, registry, o.logger, o.workerOptions); err != nil {
+		h.stop()
+		return nil, err
+	}
+	return h, nil
+}
 
+// startWorker starts the host's worker for the registry. If it fails, it
+// leaves no worker running, and the caller stops the rest of the host.
+func (h *Host) startWorker(ctx context.Context, registry *task.TaskRegistry, logger api.Logger, opts []client.TaskHubGrpcWorkerOption) error {
 	factory := func(context.Context) (grpc.ClientConnInterface, io.Closer, error) {
 		conn, err := h.dial()
 		if err != nil {
@@ -208,29 +257,38 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 		}
 		return conn, conn, nil
 	}
-	h.worker, err = client.NewTaskHubGrpcWorkerWithConnectionFactory(factory, registry, o.logger, o.workerOptions...)
+	worker, err := client.NewTaskHubGrpcWorkerWithConnectionFactory(factory, registry, logger, opts...)
 	if err != nil {
-		h.stop()
-		return nil, fmt.Errorf("failed to create worker: %w", err)
+		return fmt.Errorf("failed to create worker: %w", err)
 	}
 	startupCtx, finishStartup := newStartupContext(ctx)
-	startErr := h.worker.Start(startupCtx)
+	startErr := worker.Start(startupCtx)
 	startupErr := finishStartup()
 	if startErr != nil {
-		h.stop()
 		if startupErr != nil {
 			startErr = startupErr
 		}
-		return nil, fmt.Errorf("failed to start worker: %w", startErr)
+		return fmt.Errorf("failed to start worker: %w", startErr)
 	}
 	if startupErr != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultCloseTimeout)
 		defer cancel()
-		_ = h.worker.Shutdown(closeCtx)
-		h.stop()
-		return nil, fmt.Errorf("failed to start worker: %w", startupErr)
+		_ = worker.Shutdown(closeCtx)
+		return fmt.Errorf("failed to start worker: %w", startupErr)
 	}
-	return h, nil
+	h.worker = worker
+	return nil
+}
+
+// dialable reports whether the host's own client and worker, which dial the
+// listener's address with a net.Dialer, can open a stream connection to an
+// address of the network.
+func dialable(network string) bool {
+	switch network {
+	case "tcp", "tcp4", "tcp6", "unix":
+		return true
+	}
+	return false
 }
 
 type startupContext struct {
@@ -324,11 +382,15 @@ func (h *Host) Address() string {
 	return h.address
 }
 
-// Close stops the worker and the in-memory service, and closes the listener
-// given with [WithListener]. All orchestration state is discarded.
-// If ctx ends before in-flight work items finish, they are canceled.
+// Close stops the host's worker, if it runs one, and the in-memory service,
+// and closes the listener given with [WithListener]. All orchestration state
+// is discarded. If ctx ends before in-flight work items of the host's worker
+// finish, they are canceled.
 func (h *Host) Close(ctx context.Context) error {
-	err := h.worker.Shutdown(ctx)
+	var err error
+	if h.worker != nil {
+		err = h.worker.Shutdown(ctx)
+	}
 	h.stop()
 	return err
 }
