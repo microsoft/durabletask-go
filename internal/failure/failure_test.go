@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/durabletask-go/internal/failure"
 	"github.com/microsoft/durabletask-go/internal/protos"
 	"github.com/microsoft/durabletask-go/task"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -178,5 +179,47 @@ func TestPropertyBudgetAppliesAcrossFailureChain(t *testing.T) {
 	}
 	if truncationMarkers != 1 {
 		t.Fatalf("truncation markers = %d", truncationMarkers)
+	}
+}
+
+type invalidUTF8PropertiesError struct{}
+
+func (invalidUTF8PropertiesError) Error() string { return "bad body \xff\xfe" }
+
+func (invalidUTF8PropertiesError) DurableTaskErrorType() api.ErrorType { return "Bad\xffType" }
+
+func (invalidUTF8PropertiesError) DurableTaskStackTrace() string { return "frame \xc3" }
+
+func (invalidUTF8PropertiesError) DurableTaskErrorProperties() map[string]any {
+	return map[string]any{
+		"key\xff": "value\xfe",
+		"nested":  map[string]any{"inner\xff": []any{"item\xfe"}},
+	}
+}
+
+func TestFromErrorReplacesInvalidUTF8(t *testing.T) {
+	err := fmt.Errorf("wrapped \xff: %w", errors.Join(invalidUTF8PropertiesError{}, errors.New("other \xfe")))
+	wire := failure.FromError(err)
+	if _, marshalErr := proto.Marshal(wire); marshalErr != nil {
+		t.Fatalf("failure details are not encodable: %v", marshalErr)
+	}
+	if got := wire.GetErrorMessage(); got != "wrapped \uFFFD: bad body \uFFFD\nother \uFFFD" {
+		t.Fatalf("ErrorMessage = %q", got)
+	}
+
+	inner := wire.GetInnerFailure().GetInnerFailure()
+	if inner.GetErrorType() != "Bad\uFFFDType" || inner.GetStackTrace().GetValue() != "frame \uFFFD" {
+		t.Fatalf("inner failure = %v", inner)
+	}
+	if got := inner.GetProperties()["key\uFFFD"].GetStringValue(); got != "value\uFFFD" {
+		t.Fatalf("property value = %q", got)
+	}
+	nested := inner.GetProperties()["nested"].GetStructValue().GetFields()["inner\uFFFD"]
+	if got := nested.GetListValue().GetValues()[0].GetStringValue(); got != "item\uFFFD" {
+		t.Fatalf("nested property value = %q", got)
+	}
+
+	if _, marshalErr := proto.Marshal(failure.ToProto(&api.FailureDetails{ErrorMessage: "bad \xff"})); marshalErr != nil {
+		t.Fatalf("ToProto details are not encodable: %v", marshalErr)
 	}
 }

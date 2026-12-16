@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -228,8 +229,9 @@ func addProperties(
 	}
 	sort.Strings(keys)
 	truncated := false
-	for _, key := range keys {
-		value := valueToProto(properties[key], 0)
+	for _, rawKey := range keys {
+		key := validUTF8(rawKey)
+		value := valueToProto(properties[rawKey], 0)
 		size := len(key) + proto.Size(value)
 		if size > maxPropertyValueBytes {
 			value = structpb.NewStringValue("<property value truncated>")
@@ -296,7 +298,7 @@ func failureDetailsProperty(details *protos.TaskFailureDetails, depth int) map[s
 
 func valueToProto(value any, depth int) *structpb.Value {
 	if depth >= 16 {
-		return structpb.NewStringValue("<property nesting truncated>")
+		return stringValue("<property nesting truncated>")
 	}
 	reflected := reflect.ValueOf(value)
 	for reflected.IsValid() && (reflected.Kind() == reflect.Interface || reflected.Kind() == reflect.Pointer) {
@@ -311,11 +313,11 @@ func valueToProto(value any, depth int) *structpb.Value {
 	case bool:
 		return structpb.NewBoolValue(typed)
 	case string:
-		return structpb.NewStringValue(typed)
+		return stringValue(typed)
 	case time.Time:
-		return structpb.NewStringValue("dt:" + typed.Format(time.RFC3339Nano))
+		return stringValue("dt:" + typed.Format(time.RFC3339Nano))
 	case fmt.Stringer:
-		return structpb.NewStringValue(typed.String())
+		return stringValue(typed.String())
 	}
 
 	if !reflected.IsValid() {
@@ -325,7 +327,7 @@ func valueToProto(value any, depth int) *structpb.Value {
 	case reflect.Bool:
 		return structpb.NewBoolValue(reflected.Bool())
 	case reflect.String:
-		return structpb.NewStringValue(reflected.String())
+		return stringValue(reflected.String())
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return structpb.NewNumberValue(float64(reflected.Int()))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
@@ -333,12 +335,12 @@ func valueToProto(value any, depth int) *structpb.Value {
 	case reflect.Float32, reflect.Float64:
 		number := reflected.Float()
 		if math.IsNaN(number) || math.IsInf(number, 0) {
-			return structpb.NewStringValue(fmt.Sprint(number))
+			return stringValue(fmt.Sprint(number))
 		}
 		return structpb.NewNumberValue(number)
 	case reflect.Map:
 		if reflected.Type().Key().Kind() != reflect.String {
-			return structpb.NewStringValue(fmt.Sprint(value))
+			return stringValue(fmt.Sprint(value))
 		}
 		keys := make([]string, 0, reflected.Len())
 		for _, key := range reflected.MapKeys() {
@@ -348,7 +350,7 @@ func valueToProto(value any, depth int) *structpb.Value {
 		fields := make(map[string]*structpb.Value, len(keys))
 		for _, key := range keys {
 			mapKey := reflect.ValueOf(key).Convert(reflected.Type().Key())
-			fields[key] = valueToProto(reflected.MapIndex(mapKey).Interface(), depth+1)
+			fields[validUTF8(key)] = valueToProto(reflected.MapIndex(mapKey).Interface(), depth+1)
 		}
 		return structpb.NewStructValue(&structpb.Struct{Fields: fields})
 	case reflect.Array, reflect.Slice:
@@ -358,11 +360,22 @@ func valueToProto(value any, depth int) *structpb.Value {
 		}
 		return structpb.NewListValue(&structpb.ListValue{Values: values})
 	default:
-		return structpb.NewStringValue(fmt.Sprint(value))
+		return stringValue(fmt.Sprint(value))
 	}
 }
 
+func stringValue(value string) *structpb.Value {
+	return structpb.NewStringValue(validUTF8(value))
+}
+
+// validUTF8 replaces invalid byte sequences because protobuf string fields must be valid UTF-8;
+// an unencodable failure would otherwise make its work item fail to complete on every redelivery.
+func validUTF8(value string) string {
+	return strings.ToValidUTF8(value, "\uFFFD")
+}
+
 func truncateUTF8(value string, limit int) string {
+	value = validUTF8(value)
 	if len(value) <= limit {
 		return value
 	}
