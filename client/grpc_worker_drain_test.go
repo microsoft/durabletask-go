@@ -782,44 +782,176 @@ func TestWorkerSaturatedKindDoesNotBlockOtherKinds(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 }
 
+// blockingActivities is an activity executor whose handlers each block until
+// released by instance ID or until their context is canceled.
+type blockingActivities struct {
+	started  chan string
+	mu       sync.Mutex
+	releases map[string]chan struct{}
+	closed   bool
+}
+
+func newBlockingActivities(t *testing.T) *blockingActivities {
+	b := &blockingActivities{started: make(chan string, 16), releases: map[string]chan struct{}{}}
+	t.Cleanup(b.releaseAll)
+	return b
+}
+
+func (b *blockingActivities) gate(id string) chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	gate, ok := b.releases[id]
+	if !ok {
+		gate = make(chan struct{})
+		if b.closed {
+			close(gate)
+		}
+		b.releases[id] = gate
+	}
+	return gate
+}
+
+func (b *blockingActivities) release(id string) {
+	gate := b.gate(id)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-gate:
+	default:
+		close(gate)
+	}
+}
+
+func (b *blockingActivities) releaseAll() {
+	b.mu.Lock()
+	b.closed = true
+	ids := make([]string, 0, len(b.releases))
+	for id := range b.releases {
+		ids = append(ids, id)
+	}
+	b.mu.Unlock()
+	for _, id := range ids {
+		b.release(id)
+	}
+}
+
+func (b *blockingActivities) execute(ctx context.Context, id api.InstanceID, _ *protos.HistoryEvent) (*protos.HistoryEvent, error) {
+	b.started <- string(id)
+	select {
+	case <-b.gate(string(id)):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &protos.HistoryEvent{EventType: &protos.HistoryEvent_TaskCompleted{
+		TaskCompleted: &protos.TaskCompletedEvent{},
+	}}, nil
+}
+
+func startBlockingActivityWorker(t *testing.T, client *fakeSchedulerClient) (*TaskHubGrpcWorker, *blockingActivities) {
+	t.Helper()
+	worker := newFakeWorker(t, client, WithMaxConcurrentActivityWorkItems(1))
+	activities := newBlockingActivities(t)
+	worker.executor = &recordingExecutor{
+		executeOrchestrator: func(context.Context, api.InstanceID, []*protos.HistoryEvent, []*protos.HistoryEvent) (*task.ExecutionResults, error) {
+			return &task.ExecutionResults{Response: &protos.OrchestratorResponse{}}, nil
+		},
+		executeActivity: activities.execute,
+	}
+	require.NoError(t, worker.Start(context.Background()))
+	t.Cleanup(func() {
+		activities.releaseAll()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, worker.Shutdown(ctx))
+	})
+	return worker, activities
+}
+
+func requireNoActivityStart(t *testing.T, activities *blockingActivities, why string) {
+	t.Helper()
+	select {
+	case id := <-activities.started:
+		t.Fatalf("activity %q started: %s", id, why)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func TestWorkerShutdownAbandonsParkedWorkItem(t *testing.T) {
 	stream := newFakeWorkItemStream(2)
 	client := &fakeSchedulerClient{stream: stream}
-	worker := newFakeWorker(t, client, WithMaxConcurrentActivityWorkItems(1))
-	started := make(chan string, 2)
-	release := make(chan struct{})
-	worker.executor = &recordingExecutor{
-		executeActivity: func(ctx context.Context, id api.InstanceID, _ *protos.HistoryEvent) (*protos.HistoryEvent, error) {
-			started <- string(id)
-			<-release
-			return &protos.HistoryEvent{EventType: &protos.HistoryEvent_TaskCompleted{
-				TaskCompleted: &protos.TaskCompletedEvent{},
-			}}, nil
-		},
-	}
-	require.NoError(t, worker.Start(context.Background()))
+	worker, activities := startBlockingActivityWorker(t, client)
 	stream.results <- completionTestActivity("first")
-	require.Equal(t, "first", awaitCompletionTest(t, started))
+	require.Equal(t, "first", awaitCompletionTest(t, activities.started))
 	stream.results <- completionTestActivity("parked")
-	require.Eventually(t, func() bool { return len(stream.results) == 0 }, 5*time.Second, time.Millisecond)
 
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	shutdownDone := make(chan error, 1)
-	go func() { shutdownDone <- worker.Shutdown(context.Background()) }()
+	go func() { shutdownDone <- worker.Shutdown(shutdownCtx) }()
 	require.Eventually(t, func() bool {
 		client.mu.Lock()
 		defer client.mu.Unlock()
 		return client.activityAbandons == 1
 	}, 5*time.Second, time.Millisecond, "a parked work item must be abandoned when intake stops")
-	close(release)
+	activities.release("first")
 	require.NoError(t, awaitCompletionTest(t, shutdownDone))
-	select {
-	case id := <-started:
-		t.Fatalf("parked activity %q ran after intake stopped", id)
-	default:
-	}
+	requireNoActivityStart(t, activities, "parked work ran after intake stopped")
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	require.Len(t, client.activityCompletions, 1)
+}
+
+func TestWorkerRetiredConnectionDoesNotRunParkedWorkItem(t *testing.T) {
+	stream := newFakeWorkItemStream(3)
+	client := &fakeSchedulerClient{stream: stream}
+	_, activities := startBlockingActivityWorker(t, client)
+	stream.results <- completionTestActivity("first")
+	require.Equal(t, "first", awaitCompletionTest(t, activities.started))
+	stream.results <- completionTestActivity("parked")
+	// The stream ends while one activity runs and the other is parked. The
+	// backend releases the parked delivery's lease and will redeliver it.
+	stream.results <- fakeWorkItemResult{err: io.EOF}
+	require.Eventually(t, func() bool { return len(stream.results) == 0 }, 5*time.Second, time.Millisecond)
+
+	activities.release("first")
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.activityCompletions) == 1
+	}, 5*time.Second, time.Millisecond)
+	requireNoActivityStart(t, activities, "parked work from a retired stream must not run")
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	require.Zero(t, client.activityAbandons, "the retired stream's lease is already released")
+}
+
+func TestWorkerOverflowDispatchUsesFreedParking(t *testing.T) {
+	stream := newFakeWorkItemStream(4)
+	client := &fakeSchedulerClient{stream: stream}
+	_, activities := startBlockingActivityWorker(t, client)
+	stream.results <- completionTestActivity("a1")
+	require.Equal(t, "a1", awaitCompletionTest(t, activities.started))
+	stream.results <- completionTestActivity("a2") // parked
+	// Let a2's parking goroutine block on the slot before a3 queues behind it.
+	time.Sleep(50 * time.Millisecond)
+	stream.results <- completionTestActivity("a3") // waits in the receive loop
+	require.Eventually(t, func() bool { return len(stream.results) == 0 }, 5*time.Second, time.Millisecond)
+
+	// a2 takes the freed slot and keeps it, which frees its parking place.
+	activities.release("a1")
+	require.Equal(t, "a2", awaitCompletionTest(t, activities.started))
+	stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
+		CompletionToken: "orchestration",
+		Request: &protos.WorkItem_OrchestratorRequest{OrchestratorRequest: &protos.OrchestratorRequest{
+			InstanceId: "orchestration",
+		}},
+	}}
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.orchestrationCompletions) == 1
+	}, 5*time.Second, time.Millisecond, "a3 must move to the freed parking place so intake keeps reading")
+	requireNoActivityStart(t, activities, "a3 must wait for a slot")
 }
 
 func TestWorkerGracefulDrainPreservesIntakeLeaseUntilAcknowledged(t *testing.T) {

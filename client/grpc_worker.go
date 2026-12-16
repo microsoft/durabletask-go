@@ -597,6 +597,8 @@ type grpcWorkerConnection struct {
 	pendingWorkItems   int
 	intakeClosed       bool
 	silenceExpired     bool
+	retired            chan struct{} // lazily created; closed once the stream's leases are released
+	retiredClosed      bool
 	recoveryRequested  chan struct{}
 	recoveryDrained    chan struct{}
 	recoveryDeadline   time.Time // published by closing recoveryRequested
@@ -652,6 +654,35 @@ func (c *grpcWorkerConnection) recovering() bool {
 	default:
 		return false
 	}
+}
+
+// retiredSignal is closed when the connection retires and its stream's leases
+// are released. Work that has not started by then must not run.
+func (c *grpcWorkerConnection) retiredSignal() <-chan struct{} {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if c.retired == nil {
+		c.retired = make(chan struct{})
+	}
+	return c.retired
+}
+
+func (c *grpcWorkerConnection) markRetired() {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if c.retired == nil {
+		c.retired = make(chan struct{})
+	}
+	if !c.retiredClosed {
+		c.retiredClosed = true
+		close(c.retired)
+	}
+}
+
+func (c *grpcWorkerConnection) isRetired() bool {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	return c.retiredClosed
 }
 
 func (c *grpcWorkerConnection) registerWorkItem(run *grpcWorkerRun) bool {
@@ -1521,6 +1552,7 @@ func workItemFiltersToProto(filters *WorkItemFilters) *protos.WorkItemFilters {
 
 func (w *TaskHubGrpcWorker) retireConnection(run *grpcWorkerRun, connection *grpcWorkerConnection) <-chan struct{} {
 	connection.cancelStream()
+	connection.markRetired()
 	done := make(chan struct{})
 	run.retired.Add(1)
 	go func() {

@@ -242,7 +242,8 @@ func (w *TaskHubGrpcWorker) dispatchEntity(
 // A backend can deliver more work items of one kind than the worker advertised.
 // When that kind has no free slot, the item waits for one in the background, up
 // to parking's capacity, so the receive loop keeps reading other kinds. Only
-// when parking is also full does dispatch block the receive loop.
+// when parking is also full does dispatch block the receive loop, and then only
+// until either a slot or a parking place frees up.
 func (w *TaskHubGrpcWorker) dispatch(
 	run *grpcWorkerRun,
 	connection *grpcWorkerConnection,
@@ -258,32 +259,15 @@ func (w *TaskHubGrpcWorker) dispatch(
 	}
 	select {
 	case parking <- struct{}{}:
-		go func() {
-			err := w.awaitSlot(run, connection, slots, abandon)
-			<-parking
-			if err == nil {
-				_ = w.startWorkItem(run, connection, slots, abandon, process)
-			}
-		}()
+		go w.parkWorkItem(run, connection, slots, parking, abandon, process)
 		return nil
 	default:
 	}
-	if err := w.awaitSlot(run, connection, slots, abandon); err != nil {
-		return err
-	}
-	return w.startWorkItem(run, connection, slots, abandon, process)
-}
-
-// awaitSlot waits for a concurrency slot. If recovery or intake cancellation
-// wins instead, it settles the registered work item and returns the cause.
-func (w *TaskHubGrpcWorker) awaitSlot(
-	run *grpcWorkerRun,
-	connection *grpcWorkerConnection,
-	slots chan struct{},
-	abandon func(context.Context),
-) error {
 	select {
 	case slots <- struct{}{}:
+		return w.startWorkItem(run, connection, slots, abandon, process)
+	case parking <- struct{}{}:
+		go w.parkWorkItem(run, connection, slots, parking, abandon, process)
 		return nil
 	case <-connection.recoveryRequested:
 		connection.finishWorkItem(run)
@@ -295,8 +279,33 @@ func (w *TaskHubGrpcWorker) awaitSlot(
 	}
 }
 
+// parkWorkItem waits in the background for a slot for a work item that holds a
+// parking place. If its connection retires first, the stream's leases are gone
+// and the backend redelivers the item, so it is released without running.
+func (w *TaskHubGrpcWorker) parkWorkItem(
+	run *grpcWorkerRun,
+	connection *grpcWorkerConnection,
+	slots chan struct{},
+	parking chan struct{},
+	abandon func(context.Context),
+	process func(context.Context) workItemSettlement,
+) {
+	defer func() { <-parking }()
+	select {
+	case slots <- struct{}{}:
+		_ = w.startWorkItem(run, connection, slots, abandon, process)
+	case <-connection.retiredSignal():
+		connection.finishWorkItem(run)
+	case <-connection.recoveryRequested:
+		connection.finishWorkItem(run)
+	case <-run.intakeCtx.Done():
+		defer connection.finishWorkItem(run)
+		abandon(run.processingCtx)
+	}
+}
+
 // startWorkItem runs process for a work item that holds a slot. The checks
-// cover cancellation and recovery racing a free slot.
+// cover retirement, cancellation, and recovery racing a free slot.
 func (w *TaskHubGrpcWorker) startWorkItem(
 	run *grpcWorkerRun,
 	connection *grpcWorkerConnection,
@@ -304,6 +313,11 @@ func (w *TaskHubGrpcWorker) startWorkItem(
 	abandon func(context.Context),
 	process func(context.Context) workItemSettlement,
 ) error {
+	if connection.isRetired() {
+		<-slots
+		connection.finishWorkItem(run)
+		return nil
+	}
 	if err := run.intakeCtx.Err(); err != nil {
 		<-slots
 		defer connection.finishWorkItem(run)
