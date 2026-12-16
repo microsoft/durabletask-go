@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/microsoft/durabletask-go/api"
 	"github.com/microsoft/durabletask-go/internal/failure"
@@ -203,7 +205,7 @@ func TestFromErrorReplacesInvalidUTF8(t *testing.T) {
 	if _, marshalErr := proto.Marshal(wire); marshalErr != nil {
 		t.Fatalf("failure details are not encodable: %v", marshalErr)
 	}
-	if got := wire.GetErrorMessage(); got != "wrapped \uFFFD: bad body \uFFFD\nother \uFFFD" {
+	if got := wire.GetErrorMessage(); got != "wrapped \uFFFD: bad body \uFFFD\uFFFD\nother \uFFFD" {
 		t.Fatalf("ErrorMessage = %q", got)
 	}
 
@@ -221,5 +223,56 @@ func TestFromErrorReplacesInvalidUTF8(t *testing.T) {
 
 	if _, marshalErr := proto.Marshal(failure.ToProto(&api.FailureDetails{ErrorMessage: "bad \xff"})); marshalErr != nil {
 		t.Fatalf("ToProto details are not encodable: %v", marshalErr)
+	}
+}
+
+func TestLongInvalidUTF8IsBoundedAndValid(t *testing.T) {
+	for name, message := range map[string]string{
+		"invalid":        strings.Repeat("\xff", 1<<20),
+		"valid then bad": strings.Repeat("é", 1<<19) + "\xff",
+		"bad then valid": "\xff" + strings.Repeat("é", 1<<19),
+	} {
+		t.Run(name, func(t *testing.T) {
+			wire := failure.FromError(errors.New(message))
+			got := wire.GetErrorMessage()
+			if !utf8.ValidString(got) {
+				t.Fatal("ErrorMessage is not valid UTF-8")
+			}
+			if len(got) > 16*1024 || !strings.HasSuffix(got, "\n... truncated") {
+				t.Fatalf("ErrorMessage length = %d, suffix %q", len(got), got[max(0, len(got)-20):])
+			}
+		})
+	}
+
+	wire := failure.ToProto(&api.FailureDetails{
+		Properties: map[string]any{"large": strings.Repeat("\xff", 1<<20)},
+	})
+	if got := wire.GetProperties()["large"].GetStringValue(); got != "<property value truncated>" {
+		t.Fatalf("large property = %q", got)
+	}
+}
+
+func TestReplacedPropertyKeysDoNotOverwriteValidKeys(t *testing.T) {
+	// "\x80" sorts before the U+FFFD encoding and "\xff" after it.
+	for _, invalid := range []string{"\x80", "\xff"} {
+		wire := failure.ToProto(&api.FailureDetails{Properties: map[string]any{
+			"field\uFFFD":     "valid",
+			"field" + invalid: "replaced",
+			"nested": map[string]any{
+				"inner\uFFFD":     "valid",
+				"inner" + invalid: "replaced",
+			},
+		}})
+		properties := wire.GetProperties()
+		if got := properties["field\uFFFD"].GetStringValue(); got != "valid" {
+			t.Fatalf("%q: top-level property = %q", invalid, got)
+		}
+		nested := properties["nested"].GetStructValue().GetFields()
+		if got := nested["inner\uFFFD"].GetStringValue(); got != "valid" || len(nested) != 1 {
+			t.Fatalf("%q: nested properties = %v", invalid, nested)
+		}
+		if !properties["go.propertiesTruncated"].GetBoolValue() {
+			t.Fatalf("%q: dropped properties were not flagged: %v", invalid, properties)
+		}
 	}
 }

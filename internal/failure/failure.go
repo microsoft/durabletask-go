@@ -227,18 +227,22 @@ func addProperties(
 	for key := range properties {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
 	truncated := false
-	for _, rawKey := range keys {
-		key := validUTF8(rawKey)
-		value := valueToProto(properties[rawKey], 0)
+	for _, rawKey := range validKeysFirst(keys) {
+		key := boundedValidUTF8(rawKey, maxPropertiesBytes)
+		oldValue, exists := details.GetProperties()[key]
+		if exists && key != rawKey {
+			// A replaced key must not overwrite a property whose key was already valid.
+			truncated = true
+			continue
+		}
+		value := valueToProto(properties[rawKey], 0, &truncated)
 		size := len(key) + proto.Size(value)
 		if size > maxPropertyValueBytes {
 			value = structpb.NewStringValue("<property value truncated>")
 			size = len(key) + proto.Size(value)
 			truncated = true
 		}
-		oldValue, exists := details.GetProperties()[key]
 		oldSize := 0
 		if exists {
 			oldSize = len(key) + proto.Size(oldValue)
@@ -296,7 +300,7 @@ func failureDetailsProperty(details *protos.TaskFailureDetails, depth int) map[s
 	return result
 }
 
-func valueToProto(value any, depth int) *structpb.Value {
+func valueToProto(value any, depth int, dropped *bool) *structpb.Value {
 	if depth >= 16 {
 		return stringValue("<property nesting truncated>")
 	}
@@ -346,17 +350,21 @@ func valueToProto(value any, depth int) *structpb.Value {
 		for _, key := range reflected.MapKeys() {
 			keys = append(keys, key.String())
 		}
-		sort.Strings(keys)
 		fields := make(map[string]*structpb.Value, len(keys))
-		for _, key := range keys {
+		for _, key := range validKeysFirst(keys) {
+			field := boundedValidUTF8(key, maxPropertyValueBytes)
+			if _, exists := fields[field]; exists {
+				*dropped = true
+				continue
+			}
 			mapKey := reflect.ValueOf(key).Convert(reflected.Type().Key())
-			fields[validUTF8(key)] = valueToProto(reflected.MapIndex(mapKey).Interface(), depth+1)
+			fields[field] = valueToProto(reflected.MapIndex(mapKey).Interface(), depth+1, dropped)
 		}
 		return structpb.NewStructValue(&structpb.Struct{Fields: fields})
 	case reflect.Array, reflect.Slice:
 		values := make([]*structpb.Value, reflected.Len())
 		for i := 0; i < reflected.Len(); i++ {
-			values[i] = valueToProto(reflected.Index(i).Interface(), depth+1)
+			values[i] = valueToProto(reflected.Index(i).Interface(), depth+1, dropped)
 		}
 		return structpb.NewListValue(&structpb.ListValue{Values: values})
 	default:
@@ -365,24 +373,66 @@ func valueToProto(value any, depth int) *structpb.Value {
 }
 
 func stringValue(value string) *structpb.Value {
-	return structpb.NewStringValue(validUTF8(value))
+	return structpb.NewStringValue(boundedValidUTF8(value, maxPropertyValueBytes))
 }
 
-// validUTF8 replaces invalid byte sequences because protobuf string fields must be valid UTF-8;
-// an unencodable failure would otherwise make its work item fail to complete on every redelivery.
-func validUTF8(value string) string {
-	return strings.ToValidUTF8(value, "\uFFFD")
+// validKeysFirst sorts keys with valid UTF-8 keys before keys that need replacement,
+// so a replaced key never displaces a key that was already valid.
+func validKeysFirst(keys []string) []string {
+	valid := keys[:0:0]
+	var invalid []string
+	for _, key := range keys {
+		if utf8.ValidString(key) {
+			valid = append(valid, key)
+		} else {
+			invalid = append(invalid, key)
+		}
+	}
+	sort.Strings(valid)
+	sort.Strings(invalid)
+	return append(valid, invalid...)
+}
+
+// boundedValidUTF8 returns value with invalid bytes replaced, reading at most limit+1 bytes.
+// A longer value still exceeds limit afterwards, so callers' size checks reject it.
+func boundedValidUTF8(value string, limit int) string {
+	if len(value) > limit {
+		value = value[:limit+1]
+	}
+	result, _ := validUTF8Prefix(value, math.MaxInt)
+	return result
+}
+
+// validUTF8Prefix replaces each invalid byte with U+FFFD, because protobuf string fields must be
+// valid UTF-8; an unencodable failure would otherwise make its work item fail on every redelivery.
+// It stops before the output would exceed limit bytes and reports whether all of value fit.
+// Each input byte yields at least one output byte, so at most limit input bytes are read.
+func validUTF8Prefix(value string, limit int) (string, bool) {
+	if len(value) <= limit && utf8.ValidString(value) {
+		return value, true
+	}
+	var builder strings.Builder
+	builder.Grow(min(len(value), limit))
+	for i := 0; i < len(value); {
+		r, size := utf8.DecodeRuneInString(value[i:])
+		piece := value[i : i+size]
+		if r == utf8.RuneError && size == 1 {
+			piece = "\uFFFD"
+		}
+		if builder.Len()+len(piece) > limit {
+			return builder.String(), false
+		}
+		builder.WriteString(piece)
+		i += size
+	}
+	return builder.String(), true
 }
 
 func truncateUTF8(value string, limit int) string {
-	value = validUTF8(value)
-	if len(value) <= limit {
-		return value
+	if result, complete := validUTF8Prefix(value, limit); complete {
+		return result
 	}
 	const marker = "\n... truncated"
-	limit -= len(marker)
-	for limit > 0 && !utf8.RuneStart(value[limit]) {
-		limit--
-	}
-	return value[:limit] + marker
+	result, _ := validUTF8Prefix(value, limit-len(marker))
+	return result + marker
 }
