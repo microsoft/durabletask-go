@@ -164,7 +164,13 @@ func (c *Client) ListJobs(ctx context.Context, query ExportJobQuery) (*ExportJob
 	for _, entity := range entities.Entities {
 		description, err := jobDescription(entity)
 		if err != nil {
-			return nil, err
+			// One unreadable job must not hide the rest of the page. It is
+			// reported separately so the caller can see and delete it.
+			result.UnreadableJobs = append(result.UnreadableJobs, UnreadableExportJob{
+				JobID: entity.InstanceID.Key,
+				Err:   err,
+			})
+			continue
 		}
 		if description == nil || !query.matches(description) {
 			continue

@@ -101,12 +101,11 @@ func (r *exportRuntime) listTerminalInstancesActivity(ctx task.ActivityContext) 
 // exportInstanceHistoryActivity exports one instance's history to the
 // destination.
 //
-// A condition that retrying cannot fix is returned as an unsuccessful
-// [ExportResult] so the orchestration can collect every failing instance in a
-// page. A transient failure is returned as an activity error so the activity's
-// retry policy applies first; the orchestration collects it as a failure only
-// after every attempt is exhausted. A malformed request always fails the
-// activity.
+// An instance purged or no longer terminal since it was listed has nothing to
+// export and is reported as a successful [ExportResult] with a SkipReason. A
+// failure is returned as an activity error so the activity's retry policy
+// applies first; the orchestration collects it as a failure only after every
+// attempt is exhausted. A malformed request always fails the activity.
 func (r *exportRuntime) exportInstanceHistoryActivity(ctx task.ActivityContext) (any, error) {
 	var input ExportRequest
 	if err := ctx.GetInput(&input); err != nil {
@@ -142,18 +141,15 @@ func (r *exportRuntime) exportInstance(ctx context.Context, input ExportRequest)
 	metadata, err := r.source.FetchOrchestrationMetadata(ctx, instanceID)
 	if err != nil {
 		if errors.Is(err, api.ErrInstanceNotFound) {
-			return ExportResult{InstanceID: input.InstanceID, Error: fmt.Sprintf("instance %s not found", input.InstanceID)}, nil
+			return skippedExport(input.InstanceID, "instance %s not found", input.InstanceID), nil
 		}
 		return ExportResult{}, fmt.Errorf("failed to read instance %s metadata: %w", input.InstanceID, err)
 	}
 	if metadata == nil {
-		return ExportResult{InstanceID: input.InstanceID, Error: fmt.Sprintf("instance %s not found", input.InstanceID)}, nil
+		return skippedExport(input.InstanceID, "instance %s not found", input.InstanceID), nil
 	}
 	if !isTerminalStatus(metadata.RuntimeStatus) {
-		return ExportResult{
-			InstanceID: input.InstanceID,
-			Error:      fmt.Sprintf("instance %s is not in a completed state", input.InstanceID),
-		}, nil
+		return skippedExport(input.InstanceID, "instance %s is not in a completed state", input.InstanceID), nil
 	}
 	if metadata.ExecutionID == "" {
 		return ExportResult{}, fmt.Errorf("instance %s metadata is missing an execution ID", input.InstanceID)
@@ -214,6 +210,14 @@ func (r *exportRuntime) exportInstance(ctx context.Context, input ExportRequest)
 		BlobPath:    path,
 		EventCount:  streamed.count,
 	}, nil
+}
+
+// skippedExport reports an instance listed as terminal that has nothing left to
+// export: it was purged, or restarted and is running again. Its listed
+// execution's history is gone, so retrying cannot help and failing the page
+// would let a routine purge stop the whole job.
+func skippedExport(instanceID, format string, args ...any) ExportResult {
+	return ExportResult{InstanceID: instanceID, Success: true, SkipReason: fmt.Sprintf(format, args...)}
 }
 
 // completionTimestamp picks the instant that identifies a terminal instance.

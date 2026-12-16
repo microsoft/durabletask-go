@@ -12,6 +12,11 @@ import (
 // exportJobEntity implements the ExportJob system entity. It owns the job's
 // lifecycle, configuration, checkpoint cursor, and progress counters.
 func exportJobEntity(ctx *task.EntityContext) (any, error) {
+	// Delete runs before the state is decoded so that a job whose state can no
+	// longer be read can still be removed.
+	if strings.EqualFold(ctx.Operation, deleteOperation) {
+		return deleteExportJob(ctx), nil
+	}
 	var state ExportJobState
 	if rawState, ok := ctx.GetRawState(); ok && rawState != "" {
 		if err := json.Unmarshal([]byte(rawState), &state); err != nil {
@@ -28,10 +33,6 @@ func exportJobEntity(ctx *task.EntityContext) (any, error) {
 			return nil, nil
 		}
 		return state, nil
-	case strings.EqualFold(ctx.Operation, deleteOperation):
-		instanceID := state.OrchestratorInstanceID
-		ctx.DeleteState()
-		return instanceID, nil
 	case strings.EqualFold(ctx.Operation, createOperation):
 		if !ctx.HasInput() {
 			return nil, &ValidationError{JobID: jobID, Message: "export job creation options are required"}
@@ -117,6 +118,25 @@ func exportJobEntity(ctx *task.EntityContext) (any, error) {
 	}
 	ctx.SetRawState(string(payload))
 	return nil, nil
+}
+
+// deleteExportJob clears the job's state and returns the orchestration ID of
+// the generation it removed. Only that field is decoded, so state that fails to
+// decode as a whole still yields the ID when the field itself is readable;
+// otherwise the job is deleted without an orchestration to clean up.
+func deleteExportJob(ctx *task.EntityContext) string {
+	var captured struct {
+		OrchestratorInstanceID string `json:"OrchestratorInstanceId"`
+	}
+	if rawState, ok := ctx.GetRawState(); ok && rawState != "" {
+		if err := json.Unmarshal([]byte(rawState), &captured); err != nil {
+			ctx.Logger().Warn("deleting an export job whose state cannot be read; its orchestration is not cleaned up",
+				"jobId", ctx.ID.Key, "error", err)
+			captured.OrchestratorInstanceID = ""
+		}
+	}
+	ctx.DeleteState()
+	return captured.OrchestratorInstanceID
 }
 
 // newRunToken mints the fencing token of a new job generation.

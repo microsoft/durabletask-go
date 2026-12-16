@@ -845,3 +845,25 @@ func TestEntityRejectsCorruptState(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to deserialize export job state")
 }
+
+// TestEntityDeletesCorruptState keeps a job whose state cannot be decoded
+// deletable, recovering its orchestration ID when that field is still readable.
+func TestEntityDeletesCorruptState(t *testing.T) {
+	t.Run("unparsable state", func(t *testing.T) {
+		harness := newEntityHarness(t, "job-1")
+		harness.state = wrapperspb.String("not json")
+		result := harness.call(deleteOperation, nil)
+		assert.JSONEq(t, `""`, result)
+		assert.False(t, harness.hasState())
+	})
+
+	t.Run("state with a mistyped field", func(t *testing.T) {
+		harness := newEntityHarness(t, "job-1")
+		harness.state = wrapperspb.String(`{"Status":"bogus","OrchestratorInstanceId":"ExportJob-job-1-token"}`)
+		_, err := harness.tryCall(getOperation, nil)
+		require.Error(t, err)
+		result := harness.call(deleteOperation, nil)
+		assert.JSONEq(t, `"ExportJob-job-1-token"`, result)
+		assert.False(t, harness.hasState())
+	})
+}

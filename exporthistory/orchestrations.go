@@ -26,8 +26,8 @@ const (
 	continuousIdleDelay = time.Minute
 )
 
-// exportActivityRetryPolicy retries a single instance export before the page is
-// declared failed.
+// exportActivityRetryPolicy retries a page listing or a single instance export
+// before the job or page is declared failed.
 func exportActivityRetryPolicy() *task.RetryPolicy {
 	return &task.RetryPolicy{
 		MaxAttempts:          3,
@@ -162,10 +162,13 @@ func runExportJobOrchestration(ctx *task.OrchestrationContext, input ExportJobRu
 			listRequest.LastInstanceKey = current.Checkpoint.LastInstanceKey
 		}
 
+		// Listing is a read, so it is retried like an export: a continuous job
+		// lists every minute and must not fail on one transient backend error.
 		var page InstancePage
 		if err := ctx.CallActivity(
 			ListTerminalInstancesActivityName,
 			task.WithActivityInput(listRequest),
+			task.WithActivityRetryPolicy(exportActivityRetryPolicy()),
 		).Await(&page); err != nil {
 			return nil, err
 		}
@@ -260,6 +263,11 @@ func processBatchWithRetry(
 		failed := make([]ExportResult, 0, len(results))
 		succeeded := 0
 		for _, result := range results {
+			if result.Success && result.SkipReason != "" {
+				logger.Warn("export skipped an instance with nothing to export",
+					"jobId", jobID, "instanceId", result.InstanceID, "reason", result.SkipReason)
+				continue
+			}
 			if result.Success {
 				succeeded++
 				continue
