@@ -101,9 +101,13 @@ func TestFileStoreReportsMissingPayloadAsInvalidReference(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.False(t, largepayload.IsPermanent(err))
 
+	// Create the replacement before removing the root, so that the filesystem
+	// can't reuse the root's inode for it.
+	replacement := filepath.Join(filepath.Dir(root), "replacement")
+	require.NoError(t, os.Mkdir(replacement, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(replacement, fileStoreMarker), nil, 0o600))
 	require.NoError(t, os.Remove(root))
-	require.NoError(t, os.Mkdir(root, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(root, fileStoreMarker), nil, 0o600))
+	require.NoError(t, os.Rename(replacement, root))
 	_, err = store.Resolve(context.Background(), location)
 	require.False(t, largepayload.IsPermanent(err))
 
