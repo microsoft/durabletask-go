@@ -326,26 +326,40 @@ func TransformEntityBatchResult(
 // that externalization yields with those stores.
 const ProjectedReferenceBytes = 2048
 
-// ProjectEntityBatchResult applies TransformEntityBatchResult's rules to result
-// without storing anything: payloads that would be externalized are replaced
-// with ProjectedReferenceBytes placeholders, and a payload over the configured
-// maximum fails as externalization would.
-func ProjectEntityBatchResult(options *api.LargePayloadOptions, result *protos.EntityBatchResult) error {
+// ProjectEntityBatchResult conservatively applies TransformEntityBatchResult's
+// rules to a worst-case result without storing anything. Each payload in result
+// may be up to slackBytes longer than the real one. A payload counts as
+// externalized, and is replaced with a ProjectedReferenceBytes placeholder,
+// only when it would exceed the threshold even slackBytes shorter. Otherwise it
+// stays inline. A payload over the maximum, or an invalid reference, fails as
+// externalization would.
+func ProjectEntityBatchResult(
+	options *api.LargePayloadOptions,
+	result *protos.EntityBatchResult,
+	slackBytes int,
+) error {
 	if result == nil {
 		return nil
 	}
-	plan := newTransformPlan(options, projectExternalized)
+	project := func(_ context.Context, options *api.LargePayloadOptions, value *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+		return projectExternalized(options, value, slackBytes)
+	}
+	plan := newTransformPlan(options, project)
 	planEntityBatchResult(plan, result)
 	return plan.run(context.Background())
 }
 
 func projectExternalized(
-	_ context.Context,
 	options *api.LargePayloadOptions,
 	value *wrapperspb.StringValue,
+	slackBytes int,
 ) (*wrapperspb.StringValue, error) {
-	if value == nil || options == nil {
+	if value == nil {
 		return value, nil
+	}
+	if options == nil {
+		// Matches Externalize, which rejects references without a store.
+		return Externalize(context.Background(), nil, value)
 	}
 	normalized, err := api.NormalizeLargePayloadOptions(options)
 	if err != nil {
@@ -355,19 +369,21 @@ func projectExternalized(
 	if err != nil {
 		return nil, err
 	}
-	if isToken || isRecognizedReference(value.GetValue()) {
+	if isToken {
 		return value, nil
+	}
+	if _, ok, err := parseReference(value.GetValue(), normalized.MaxPayloadBytes); ok || err != nil {
+		return value, err
 	}
 	size := len(value.GetValue())
 	if size > normalized.MaxPayloadBytes {
 		return nil, fmt.Errorf("%w: %d bytes exceeds %d", api.ErrLargePayloadTooLarge, size, normalized.MaxPayloadBytes)
 	}
-	if !exceedsThreshold(normalized, size) {
+	if !exceedsThreshold(normalized, max(size-slackBytes, 0)) {
 		return value, nil
 	}
 	return wrapperspb.String(strings.Repeat("x", ProjectedReferenceBytes)), nil
 }
-
 func planEntityBatchResult(plan *transformPlan, result *protos.EntityBatchResult) {
 	plan.add(&result.EntityState)
 	for _, operationResult := range result.Results {

@@ -146,7 +146,7 @@ func TestScheduleCreateRejectsInputThatStaysInlineWithExternalization(t *testing
 	executor := newScheduleSizeExecutor(t)
 	store := payload.NewMemoryStore()
 	options := &api.LargePayloadOptions{Store: store, Resolver: store, ThresholdBytes: 3 << 20}
-	ctx := largepayload.WithExternalization(context.Background(), options)
+	ctx := withPayloadPolicy(options)
 	for _, tc := range scheduleSizeCases {
 		t.Run(tc.name, func(t *testing.T) {
 			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, largeScheduleOptions(tc.tags)))
@@ -167,7 +167,7 @@ func TestScheduleCreateRejectsInputThatCannotBeExternalized(t *testing.T) {
 	input := largeScheduleInput()
 	// The input fits the maximum, but the stored state that contains it doesn't.
 	options := &api.LargePayloadOptions{Store: store, Resolver: store, MaxPayloadBytes: len(input) + 16}
-	ctx := largepayload.WithExternalization(context.Background(), options)
+	ctx := withPayloadPolicy(options)
 	for _, tc := range scheduleSizeCases {
 		t.Run(tc.name, func(t *testing.T) {
 			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, largeScheduleOptions(tc.tags)))
@@ -188,7 +188,7 @@ func TestScheduleCreateAcceptsInputThatIsExternalized(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := payload.NewMemoryStore()
 			options := &api.LargePayloadOptions{Store: store, Resolver: store}
-			ctx := largepayload.WithExternalization(context.Background(), options)
+			ctx := withPayloadPolicy(options)
 			created, err := executor.ExecuteEntity(ctx, scheduleCreateRequest(t, largeScheduleOptions(tc.tags)))
 			require.NoError(t, err)
 			require.NotNil(t, created.Results[0].GetSuccess())
@@ -258,9 +258,75 @@ func TestScheduleRunSizePreflightCoversRunResult(t *testing.T) {
 			ran := runScheduleBatch(t, context.Background(), executor, "fits", created.EntityState)
 			projected, err := scheduleRunResult(&task.EntityContext{}, state, "v1")
 			require.NoError(t, err)
+			// Real run timestamps carry nanoseconds; the projection must not be shorter.
+			require.GreaterOrEqual(t, len(projected.EntityState.GetValue()), len(ran.EntityState.GetValue()))
 			projectedSize, actual := proto.Size(projected), proto.Size(ran)
 			require.GreaterOrEqual(t, projectedSize, actual)
 			require.Less(t, projectedSize-actual, 256)
 		})
 	}
+}
+
+func withPayloadPolicy(options *api.LargePayloadOptions) context.Context {
+	return largepayload.WithCompletionPolicy(context.Background(), largepayload.CompletionPolicy{LargePayloads: options})
+}
+
+// A threshold between a real state's size and the worst-case projection may
+// leave the real state inline, so the check must treat it as inline.
+func TestScheduleCreateTreatsStateNearThresholdAsInline(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	options := largeScheduleOptions(nil)
+	config, err := scheduleConfigFromCreate(&task.EntityContext{}, options)
+	require.NoError(t, err)
+	worst, err := scheduleRunResult(&task.EntityContext{}, scheduleState{
+		Status:                 ScheduleStatusActive,
+		ExecutionToken:         newExecutionToken(),
+		ScheduleCreatedAt:      time.Now().UTC(),
+		ScheduleLastModifiedAt: time.Now().UTC(),
+		ScheduleConfiguration:  config,
+	}, "")
+	require.NoError(t, err)
+	store := payload.NewMemoryStore()
+	policy := &api.LargePayloadOptions{
+		Store:          store,
+		Resolver:       store,
+		ThresholdBytes: len(worst.EntityState.GetValue()) - 5,
+	}
+	created, err := executor.ExecuteEntity(withPayloadPolicy(policy), scheduleCreateRequest(t, options))
+	require.NoError(t, err)
+	requireScheduleValidationFailure(t, created, "message limit")
+}
+
+// The worker's completion bound reflects a lower send limit.
+func TestScheduleCreateUsesWorkerCompletionBound(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	options := ScheduleCreationOptions{
+		ScheduleID:         "capped",
+		OrchestrationName:  "Backup",
+		OrchestrationInput: `"` + strings.Repeat("a", 600*1024) + `"`,
+		Interval:           time.Hour,
+	}
+	created, err := executor.ExecuteEntity(context.Background(), scheduleCreateRequest(t, options))
+	require.NoError(t, err)
+	require.NotNil(t, created.Results[0].GetSuccess())
+
+	capped := largepayload.WithCompletionPolicy(context.Background(), largepayload.CompletionPolicy{MaxBytes: 1 << 20})
+	created, err = executor.ExecuteEntity(capped, scheduleCreateRequest(t, options))
+	require.NoError(t, err)
+	requireScheduleValidationFailure(t, created, "1048576-byte message limit")
+}
+
+// An invalid payload reference fails every run's externalization.
+func TestScheduleCreateRejectsInvalidPayloadReference(t *testing.T) {
+	executor := newScheduleSizeExecutor(t)
+	store := payload.NewMemoryStore()
+	policy := &api.LargePayloadOptions{Store: store, Resolver: store}
+	created, err := executor.ExecuteEntity(withPayloadPolicy(policy), scheduleCreateRequest(t, ScheduleCreationOptions{
+		ScheduleID:         "reference",
+		OrchestrationName:  "Backup",
+		OrchestrationInput: api.DurableTaskPayloadReferencePrefix + "!",
+		Interval:           time.Hour,
+	}))
+	require.NoError(t, err)
+	requireScheduleValidationFailure(t, created, "externalize")
 }

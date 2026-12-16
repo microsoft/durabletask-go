@@ -1895,7 +1895,10 @@ func TestTaskHubGrpcWorkerMarksEntityExternalization(t *testing.T) {
 			worker.executor = &recordingExecutor{
 				executeEntity: func(ctx context.Context, _ *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
 					called = true
-					seen = largepayload.ExternalizationOptions(ctx)
+					policy, ok := largepayload.CompletionPolicyFrom(ctx)
+					require.True(t, ok)
+					require.Equal(t, DefaultMaxOrchestratorCompletionBytes, policy.MaxBytes)
+					seen = policy.LargePayloads
 					return &protos.EntityBatchResult{Results: []*protos.OperationResult{{
 						ResultType: &protos.OperationResult_Success{Success: &protos.OperationResultSuccess{}},
 					}}}, nil

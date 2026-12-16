@@ -726,9 +726,10 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 		return w.abandonEntity(ctx, client, completionToken)
 	}
 	entityCtx := dttrace.WithEntityBatch(ctx, batchTrace)
-	if w.options.largePayloads != nil {
-		entityCtx = largepayload.WithExternalization(entityCtx, w.options.largePayloads)
-	}
+	entityCtx = largepayload.WithCompletionPolicy(entityCtx, largepayload.CompletionPolicy{
+		LargePayloads: w.options.largePayloads,
+		MaxBytes:      w.options.maxOrchestratorCompletionBytes,
+	})
 	entityStartedAt := time.Now()
 	result, err := executeEntitySafely(entityCtx, executor, batch)
 	entityEndedAt := time.Now()

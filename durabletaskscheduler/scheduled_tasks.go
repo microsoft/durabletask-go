@@ -992,19 +992,31 @@ func newScheduledStart(
 	return start, nil
 }
 
-// maxScheduleRunResultBytes bounds the entity batch result of one schedule run.
-// It keeps the same headroom below the Durable Task Scheduler's 4 MiB message
-// limit as the worker's orchestrator completion bound, which covers the
-// completion token and routing metadata the worker adds to the result.
+// maxScheduleRunResultBytes bounds the entity batch result of one schedule run
+// when the worker doesn't supply its own completion bound. It keeps the same
+// headroom below the Durable Task Scheduler's 4 MiB message limit as the
+// worker's orchestrator completion bound, which covers the completion token and
+// routing metadata the worker adds to the result.
 const maxScheduleRunResultBytes = durabletaskclient.DefaultMaxOrchestratorCompletionBytes
+
+// worstCaseRunTime has the longest JSON encoding a run timestamp can have: a
+// four-digit year and nanosecond precision in UTC.
+var worstCaseRunTime = time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC)
+
+// scheduleRunSlackBytes is how much shorter a real run's payloads can be than
+// the worst case: the stored state's two run timestamps can each be up to 10
+// bytes shorter than worstCaseRunTime.
+const scheduleRunSlackBytes = 64
 
 // validateScheduleRunSize rejects a schedule whose runs could never be
 // delivered. Each run saves the schedule, which retains the orchestration
 // input, and starts the target with the same input in one entity batch result,
 // so an input that fits a creation request can still exceed the message limit
-// on every run. The check projects the worker's large-payload rules onto that
-// result: payloads below the threshold stay inline, and a payload above the
-// maximum fails every run's externalization.
+// on every run. The check builds a worst-case result and conservatively
+// projects the worker's large-payload rules onto it: a payload that could fall
+// at or below the threshold counts as inline, and a payload that could exceed
+// the maximum fails, as every run's externalization would. It compares the
+// result with the worker's completion bound, which reflects its send limit.
 //
 // This is an estimate for a run that executes alone. A batch that combines a
 // run with other operations on the same schedule carries more, and the worker
@@ -1018,22 +1030,25 @@ func validateScheduleRunSize(
 	if err != nil {
 		return err
 	}
-	if err := largepayload.ProjectEntityBatchResult(
-		largepayload.ExternalizationOptions(ctx.Context()), result,
-	); err != nil {
-		if errors.Is(err, api.ErrLargePayloadTooLarge) {
+	policy, _ := largepayload.CompletionPolicyFrom(ctx.Context())
+	limit := maxScheduleRunResultBytes
+	if policy.MaxBytes > 0 {
+		limit = min(limit, policy.MaxBytes)
+	}
+	if err := largepayload.ProjectEntityBatchResult(policy.LargePayloads, result, scheduleRunSlackBytes); err != nil {
+		if errors.Is(err, api.ErrLargePayloadTooLarge) || errors.Is(err, api.ErrLargePayloadReference) {
 			return &ScheduleValidationError{Message: fmt.Sprintf(
 				"each run of this schedule would fail to externalize its payloads: %v", err,
 			)}
 		}
 		return err
 	}
-	if size := proto.Size(result); size > maxScheduleRunResultBytes {
+	if size := proto.Size(result); size > limit {
 		return &ScheduleValidationError{Message: fmt.Sprintf(
 			"each run of this schedule would produce a %d-byte entity result, which exceeds the %d-byte message limit; "+
 				"the schedule stores the orchestration input and also sends it to every run, so reduce the input "+
 				"or configure large-payload externalization with a threshold below the input size",
-			size, maxScheduleRunResultBytes,
+			size, limit,
 		)}
 	}
 	return nil
@@ -1048,9 +1063,7 @@ func scheduleRunResult(
 	defaultVersion string,
 ) (*protos.EntityBatchResult, error) {
 	config := state.ScheduleConfiguration
-	// The latest instant the schedule can represent has the longest timestamp
-	// encoding, so the measured state is never smaller than a real run's.
-	at := maxScheduleTime
+	at := worstCaseRunTime
 	state.LastRunAt = at
 	state.NextRunAt = at
 	stateJSON, err := json.Marshal(state)

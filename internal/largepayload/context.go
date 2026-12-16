@@ -6,18 +6,23 @@ import (
 	"github.com/microsoft/durabletask-go/api"
 )
 
-type externalizationKey struct{}
-
-// WithExternalization records on ctx the large-payload options the worker
-// applies to a work item's completion. Handlers that preflight message sizes
-// use them to project which payloads the completion carries inline.
-func WithExternalization(ctx context.Context, options *api.LargePayloadOptions) context.Context {
-	return context.WithValue(ctx, externalizationKey{}, options)
+// CompletionPolicy describes how the worker sends a work item's completion:
+// the large-payload options it applies, if any, and the largest message it
+// sends. Handlers that preflight message sizes read it from the context.
+type CompletionPolicy struct {
+	LargePayloads *api.LargePayloadOptions
+	MaxBytes      int
 }
 
-// ExternalizationOptions returns the options recorded by WithExternalization,
-// or nil when the work item's payloads stay inline.
-func ExternalizationOptions(ctx context.Context) *api.LargePayloadOptions {
-	options, _ := ctx.Value(externalizationKey{}).(*api.LargePayloadOptions)
-	return options
+type completionPolicyKey struct{}
+
+// WithCompletionPolicy records policy on ctx.
+func WithCompletionPolicy(ctx context.Context, policy CompletionPolicy) context.Context {
+	return context.WithValue(ctx, completionPolicyKey{}, policy)
+}
+
+// CompletionPolicyFrom returns the policy recorded by WithCompletionPolicy.
+func CompletionPolicyFrom(ctx context.Context) (CompletionPolicy, bool) {
+	policy, ok := ctx.Value(completionPolicyKey{}).(CompletionPolicy)
+	return policy, ok
 }
