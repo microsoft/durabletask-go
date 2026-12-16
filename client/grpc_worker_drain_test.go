@@ -867,91 +867,109 @@ func startBlockingActivityWorker(t *testing.T, client *fakeSchedulerClient) (*Ta
 	return worker, activities
 }
 
+// requireNoActivityStart must run inside a synctest bubble: it waits until
+// every worker goroutine is blocked before checking.
 func requireNoActivityStart(t *testing.T, activities *blockingActivities, why string) {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case id := <-activities.started:
 		t.Fatalf("activity %q started: %s", id, why)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 }
 
 func TestWorkerShutdownAbandonsParkedWorkItem(t *testing.T) {
-	stream := newFakeWorkItemStream(2)
-	client := &fakeSchedulerClient{stream: stream}
-	worker, activities := startBlockingActivityWorker(t, client)
-	stream.results <- completionTestActivity("first")
-	require.Equal(t, "first", awaitCompletionTest(t, activities.started))
-	stream.results <- completionTestActivity("parked")
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(2)
+		client := &fakeSchedulerClient{stream: stream}
+		worker, activities := startBlockingActivityWorker(t, client)
+		stream.results <- completionTestActivity("first")
+		require.Equal(t, "first", awaitCompletionTest(t, activities.started))
+		stream.results <- completionTestActivity("parked")
+		// The parked item's goroutine is blocked on the slot and the receive
+		// loop is back in Recv.
+		synctest.Wait()
+		require.Empty(t, stream.results)
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	shutdownDone := make(chan error, 1)
-	go func() { shutdownDone <- worker.Shutdown(shutdownCtx) }()
-	require.Eventually(t, func() bool {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownDone := make(chan error, 1)
+		go func() { shutdownDone <- worker.Shutdown(shutdownCtx) }()
+		synctest.Wait()
+		client.mu.Lock()
+		abandons := client.activityAbandons
+		client.mu.Unlock()
+		require.Equal(t, 1, abandons, "a parked work item must be abandoned when intake stops")
+		activities.release("first")
+		require.NoError(t, awaitCompletionTest(t, shutdownDone))
+		requireNoActivityStart(t, activities, "parked work ran after intake stopped")
 		client.mu.Lock()
 		defer client.mu.Unlock()
-		return client.activityAbandons == 1
-	}, 5*time.Second, time.Millisecond, "a parked work item must be abandoned when intake stops")
-	activities.release("first")
-	require.NoError(t, awaitCompletionTest(t, shutdownDone))
-	requireNoActivityStart(t, activities, "parked work ran after intake stopped")
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	require.Len(t, client.activityCompletions, 1)
+		require.Len(t, client.activityCompletions, 1)
+	})
 }
 
 func TestWorkerRetiredConnectionDoesNotRunParkedWorkItem(t *testing.T) {
-	stream := newFakeWorkItemStream(3)
-	client := &fakeSchedulerClient{stream: stream}
-	_, activities := startBlockingActivityWorker(t, client)
-	stream.results <- completionTestActivity("first")
-	require.Equal(t, "first", awaitCompletionTest(t, activities.started))
-	stream.results <- completionTestActivity("parked")
-	// The stream ends while one activity runs and the other is parked. The
-	// backend releases the parked delivery's lease and will redeliver it.
-	stream.results <- fakeWorkItemResult{err: io.EOF}
-	require.Eventually(t, func() bool { return len(stream.results) == 0 }, 5*time.Second, time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(3)
+		client := &fakeSchedulerClient{stream: stream}
+		_, activities := startBlockingActivityWorker(t, client)
+		stream.results <- completionTestActivity("first")
+		require.Equal(t, "first", awaitCompletionTest(t, activities.started))
+		stream.results <- completionTestActivity("parked")
+		synctest.Wait()
+		// The stream ends while one activity runs and the other is parked. The
+		// backend releases the parked delivery's lease and will redeliver it.
+		stream.results <- fakeWorkItemResult{err: io.EOF}
+		// Retirement completes, and the parked item gives up its parking place,
+		// while the first activity still holds the only slot.
+		synctest.Wait()
+		require.Empty(t, stream.results)
 
-	activities.release("first")
-	require.Eventually(t, func() bool {
+		activities.release("first")
+		synctest.Wait()
+		client.mu.Lock()
+		completions := len(client.activityCompletions)
+		client.mu.Unlock()
+		require.Equal(t, 1, completions)
+		requireNoActivityStart(t, activities, "parked work from a retired stream must not run")
 		client.mu.Lock()
 		defer client.mu.Unlock()
-		return len(client.activityCompletions) == 1
-	}, 5*time.Second, time.Millisecond)
-	requireNoActivityStart(t, activities, "parked work from a retired stream must not run")
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	require.Zero(t, client.activityAbandons, "the retired stream's lease is already released")
+		require.Zero(t, client.activityAbandons, "the retired stream's lease is already released")
+	})
 }
 
 func TestWorkerOverflowDispatchUsesFreedParking(t *testing.T) {
-	stream := newFakeWorkItemStream(4)
-	client := &fakeSchedulerClient{stream: stream}
-	_, activities := startBlockingActivityWorker(t, client)
-	stream.results <- completionTestActivity("a1")
-	require.Equal(t, "a1", awaitCompletionTest(t, activities.started))
-	stream.results <- completionTestActivity("a2") // parked
-	// Let a2's parking goroutine block on the slot before a3 queues behind it.
-	time.Sleep(50 * time.Millisecond)
-	stream.results <- completionTestActivity("a3") // waits in the receive loop
-	require.Eventually(t, func() bool { return len(stream.results) == 0 }, 5*time.Second, time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(4)
+		client := &fakeSchedulerClient{stream: stream}
+		_, activities := startBlockingActivityWorker(t, client)
+		stream.results <- completionTestActivity("a1")
+		require.Equal(t, "a1", awaitCompletionTest(t, activities.started))
+		stream.results <- completionTestActivity("a2") // parked
+		// a2's parking goroutine blocks on the slot before a3 queues behind it.
+		synctest.Wait()
+		stream.results <- completionTestActivity("a3") // waits in the receive loop
+		synctest.Wait()
+		require.Empty(t, stream.results)
 
-	// a2 takes the freed slot and keeps it, which frees its parking place.
-	activities.release("a1")
-	require.Equal(t, "a2", awaitCompletionTest(t, activities.started))
-	stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
-		CompletionToken: "orchestration",
-		Request: &protos.WorkItem_OrchestratorRequest{OrchestratorRequest: &protos.OrchestratorRequest{
-			InstanceId: "orchestration",
-		}},
-	}}
-	require.Eventually(t, func() bool {
+		// a2 takes the freed slot and keeps it, which frees its parking place.
+		activities.release("a1")
+		require.Equal(t, "a2", awaitCompletionTest(t, activities.started))
+		stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
+			CompletionToken: "orchestration",
+			Request: &protos.WorkItem_OrchestratorRequest{OrchestratorRequest: &protos.OrchestratorRequest{
+				InstanceId: "orchestration",
+			}},
+		}}
+		synctest.Wait()
 		client.mu.Lock()
-		defer client.mu.Unlock()
-		return len(client.orchestrationCompletions) == 1
-	}, 5*time.Second, time.Millisecond, "a3 must move to the freed parking place so intake keeps reading")
-	requireNoActivityStart(t, activities, "a3 must wait for a slot")
+		completions := len(client.orchestrationCompletions)
+		client.mu.Unlock()
+		require.Equal(t, 1, completions, "a3 must move to the freed parking place so intake keeps reading")
+		requireNoActivityStart(t, activities, "a3 must wait for a slot")
+	})
 }
 
 func TestWorkerGracefulDrainPreservesIntakeLeaseUntilAcknowledged(t *testing.T) {
