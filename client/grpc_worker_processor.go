@@ -898,6 +898,11 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 			compact := &protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}
 			result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, nil, compact, entityEndedAt)
 		}
+		if proto.Size(result) > w.options.maxOrchestratorCompletionBytes {
+			// The per-operation timestamps are optional.
+			result = failEntityOperations(completionToken, request.GetEntityState(), operationInfos, nil,
+				&protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}, time.Time{})
+		}
 		if size := proto.Size(result); size > w.options.maxOrchestratorCompletionBytes {
 			w.logger.Errorf(
 				"%s: the entity's state and the routing of its %d operations alone take %d bytes, more than the %d-byte worker completion bound; the batch can't be settled",
@@ -917,7 +922,7 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 // batch-level failure, so the batch instead keeps the entity's original state
 // and drops its actions, and every operation that hasn't already failed fails
 // with details. Successful operations keep their start and end times; the
-// others use failedAt.
+// others use failedAt, or no times when failedAt is zero.
 func failEntityOperations(
 	completionToken string,
 	originalState *wrapperspb.StringValue,
@@ -932,7 +937,10 @@ func failEntityOperations(
 			results[i] = executed[i]
 			continue
 		}
-		startedAt, endedAt := timestamppb.New(failedAt), timestamppb.New(failedAt)
+		var startedAt, endedAt *timestamppb.Timestamp
+		if !failedAt.IsZero() {
+			startedAt, endedAt = timestamppb.New(failedAt), timestamppb.New(failedAt)
+		}
 		if i < len(executed) && executed[i].GetSuccess() != nil {
 			startedAt, endedAt = executed[i].GetSuccess().GetStartTimeUtc(), executed[i].GetSuccess().GetEndTimeUtc()
 		}
