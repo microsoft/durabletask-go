@@ -3,11 +3,13 @@ package exporthistory
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -139,8 +141,13 @@ func NewAzureBlobHistoryStore(options AzureBlobHistoryStoreOptions) (*AzureBlobH
 		return nil, &ValidationError{Message: "connection string and token credential cannot be combined"}
 	}
 
+	// Match azcore's private default client, including HTTP/2 health checks.
+	transport := bloberrors.NewHTTPTransport()
+	transport.MaxIdleConnsPerHost = 10
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, Renegotiation: tls.RenegotiateFreelyAsClient}
 	clientOptions := &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{
-		PerRetryPolicies: []policy.Policy{bloberrors.RedactSAS{}},
+		Transport: bloberrors.Transport{Base: &http.Client{Transport: transport}},
 		Retry: policy.RetryOptions{
 			MaxRetries:    8,
 			RetryDelay:    250 * time.Millisecond,

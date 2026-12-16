@@ -113,21 +113,9 @@ func NewAzureBlobStore(options AzureBlobStoreOptions) (*AzureBlobStore, error) {
 }
 
 func newAzureBlobClientOptions() *azblob.ClientOptions {
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		DisableCompression:    true,
-	}
+	transport := bloberrors.NewHTTPTransport()
+	transport.DisableCompression = true
 	return &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{
-		PerRetryPolicies: []policy.Policy{bloberrors.RedactSAS{}},
 		Retry: policy.RetryOptions{
 			MaxRetries:    8,
 			RetryDelay:    250 * time.Millisecond,
@@ -143,7 +131,9 @@ func newAzureBlobClientOptions() *azblob.ClientOptions {
 	}}
 }
 
-func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.ClientOptions) (*AzureBlobStore, error) {
+func newAzureBlobStore(options AzureBlobStoreOptions, opts *azblob.ClientOptions) (*AzureBlobStore, error) {
+	clientOptions := *opts
+	clientOptions.Transport = bloberrors.Transport{Base: opts.Transport}
 	container := options.Container
 	if container == "" {
 		container = "durabletask-payloads"
@@ -179,7 +169,7 @@ func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.Clie
 		err    error
 	)
 	if options.ConnectionString != "" {
-		client, err = azblob.NewClientFromConnectionString(options.ConnectionString, clientOptions)
+		client, err = azblob.NewClientFromConnectionString(options.ConnectionString, &clientOptions)
 	} else {
 		accountURL, parseErr := url.Parse(options.AccountURL)
 		if parseErr != nil || strings.ContainsAny(options.AccountURL, "?#") {
@@ -189,7 +179,7 @@ func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.Clie
 		if err != nil {
 			return nil, err
 		}
-		client, err = azblob.NewClient(accountURL.String(), options.Credential, clientOptions)
+		client, err = azblob.NewClient(accountURL.String(), options.Credential, &clientOptions)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("create Azure Blob client: %w", bloberrors.Sanitize(err))
@@ -223,7 +213,7 @@ func newAzureBlobStore(options AzureBlobStoreOptions, clientOptions *azblob.Clie
 		if _, exists := additional[key]; exists {
 			continue
 		}
-		additionalClient, clientErr := azblob.NewClient(key, options.Credential, clientOptions)
+		additionalClient, clientErr := azblob.NewClient(key, options.Credential, &clientOptions)
 		if clientErr != nil {
 			return nil, fmt.Errorf("create additional Azure Blob client: %w", bloberrors.Sanitize(clientErr))
 		}

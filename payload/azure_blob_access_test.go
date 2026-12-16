@@ -407,6 +407,21 @@ func TestAzureBlobStoreRedactsSASAfterRetries(t *testing.T) {
 	require.NotContains(t, logs.String(), "configured")
 }
 
+func TestAzureBlobStorePreservesSignedPartialDownload(t *testing.T) {
+	const endpoint = "https://account.blob.core.windows.net"
+	store, recorder := newAccessTestAzureBlobStore(t, blobAccessOptions(endpoint, "sas"))
+	recorder.respond = func(req *http.Request) *http.Response {
+		return &http.Response{
+			Request:    req,
+			StatusCode: http.StatusPartialContent,
+			Body:       io.NopCloser(strings.NewReader("payload")),
+		}
+	}
+	body, err := store.Resolve(t.Context(), endpoint+"/mycontainer/blob")
+	require.NoError(t, err)
+	require.Equal(t, "payload", string(body))
+}
+
 func TestAzureBlobStorePreservesBodyOnlyErrorCodes(t *testing.T) {
 	const endpoint = "https://account.blob.core.windows.net"
 	store, recorder := newAccessTestAzureBlobStore(t, blobAccessOptions(endpoint, "sas"))

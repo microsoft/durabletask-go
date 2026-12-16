@@ -335,26 +335,32 @@ func TestAzureBlobHistoryStoreRedactsWrappedSASFailures(t *testing.T) {
 	}
 }
 
-func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
-	var logs strings.Builder
-	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
-	t.Cleanup(func() { azlog.SetListener(nil) })
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
-		w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
-		w.Header().Set("x-ms-request-id", "test-request")
-		w.Header().Set("Retry-After", "15")
-		w.Header().Set("Location", r.URL.String())
-		http.Error(w, r.URL.String(), http.StatusForbidden)
-	}))
-	defer server.Close()
+func newSignedHistoryStore(t *testing.T, handler http.HandlerFunc) *AzureBlobHistoryStore {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
 	store, err := NewAzureBlobHistoryStore(AzureBlobHistoryStoreOptions{
 		ConnectionString:  "BlobEndpoint=" + server.URL + "/account;SharedAccessSignature=sv=test&sig=synthetic",
 		ContainerName:     "primary",
 		AllowInsecureHTTP: true,
 	})
 	require.NoError(t, err)
-	err = store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
+	return store
+}
+
+func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
+	var logs strings.Builder
+	azlog.SetListener(func(_ azlog.Event, message string) { logs.WriteString(message) })
+	t.Cleanup(func() { azlog.SetListener(nil) })
+	store := newSignedHistoryStore(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
+		w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
+		w.Header().Set("x-ms-request-id", "test-request")
+		w.Header().Set("Retry-After", "15")
+		w.Header().Set("Location", r.URL.String())
+		http.Error(w, r.URL.String(), http.StatusForbidden)
+	})
+	err := store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
 	var responseErr *azcore.ResponseError
 	require.ErrorAs(t, err, &responseErr)
 	require.Equal(t, http.StatusForbidden, responseErr.StatusCode)
@@ -366,6 +372,62 @@ func TestAzureBlobHistoryStoreRedactsSASResponse(t *testing.T) {
 	require.NotContains(t, failure.FromError(err).String(), "synthetic")
 	require.Contains(t, logs.String(), "AuthorizationPermissionMismatch")
 	require.NotContains(t, logs.String(), "synthetic")
+}
+
+func TestAzureBlobHistoryStoreRedactsUnexpectedOK(t *testing.T) {
+	var logs strings.Builder
+	azlog.SetListener(func(event azlog.Event, message string) {
+		if event == azlog.EventResponseError {
+			logs.WriteString(message)
+		}
+	})
+	t.Cleanup(func() { azlog.SetListener(nil) })
+	store := newSignedHistoryStore(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "synthetic", r.URL.Query().Get("sig"))
+		http.Error(w, r.RequestURI, http.StatusOK)
+	})
+	err := store.Write(t.Context(), ExportObject{Container: "primary", Name: "history.json"})
+	var responseErr *azcore.ResponseError
+	require.ErrorAs(t, err, &responseErr)
+	require.Equal(t, http.StatusOK, responseErr.StatusCode)
+	require.Contains(t, logs.String(), "200")
+	require.NotContains(t, logs.String(), "synthetic")
+}
+
+func TestAzureBlobHistoryStoreRedactsRedirectFailures(t *testing.T) {
+	for _, location := range []string{"/redirected?sig=redirect-marker", "/bad%zz?sig=redirect-marker"} {
+		t.Run(location, func(t *testing.T) {
+			var logs strings.Builder
+			azlog.SetListener(func(event azlog.Event, message string) {
+				if event == azlog.EventResponse || event == azlog.EventRetryPolicy {
+					logs.WriteString(message)
+				}
+			})
+			t.Cleanup(func() { azlog.SetListener(nil) })
+			store := newSignedHistoryStore(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirected" {
+					assert.Equal(t, "redirect-marker", r.URL.Query().Get("sig"))
+					panic(http.ErrAbortHandler)
+				}
+				w.Header().Set("Location", location)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			})
+			ctx := policy.WithRetryOptions(t.Context(), policy.RetryOptions{MaxRetries: -1})
+			err := store.Write(ctx, ExportObject{Container: "primary", Name: "history.json"})
+			var requestErr *url.Error
+			require.ErrorAs(t, err, &requestErr)
+			if strings.HasPrefix(location, "/redirected") {
+				require.True(t, strings.HasSuffix(requestErr.URL, "/redirected"), requestErr.URL)
+			} else {
+				require.ErrorContains(t, err, "invalid redirect location")
+			}
+			require.Contains(t, logs.String(), "ERROR")
+			for _, marker := range []string{"synthetic", "redirect-marker"} {
+				assert.NotContains(t, logs.String(), marker)
+				assert.NotContains(t, failure.FromError(err).String(), marker)
+			}
+		})
+	}
 }
 
 func TestAzureBlobHistoryStoreRedactsJoinedReaderErrors(t *testing.T) {

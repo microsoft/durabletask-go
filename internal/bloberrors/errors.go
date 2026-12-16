@@ -13,35 +13,7 @@ import (
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 )
-
-// RedactSAS runs inside the SDK retry loop, before it logs transport errors
-// and before it formats and logs the final response body.
-type RedactSAS struct{}
-
-// Do leaves outgoing requests and successful downloads untouched.
-func (RedactSAS) Do(req *policy.Request) (*http.Response, error) {
-	resp, err := req.Next()
-	if err != nil {
-		return resp, Sanitize(err)
-	}
-	if resp.StatusCode < http.StatusMultipleChoices || !req.Raw().URL.Query().Has("sig") {
-		return resp, nil
-	}
-	code := resp.Header.Get("x-ms-error-code")
-	if code == "" {
-		body, err := runtime.Payload(resp)
-		if err != nil {
-			return nil, Sanitize(err)
-		}
-		code = responseCode(body)
-	} else {
-		runtime.Drain(resp)
-	}
-	return safeResponse(resp, req.Raw(), code), nil
-}
 
 // Older Storage responses can supply the error code only in the body.
 // Keep it for bloberror.HasCode without forwarding the service message.
@@ -100,6 +72,10 @@ func sanitize(err error) (error, bool) {
 	switch e := err.(type) { //nolint:errorlint // Inspect this node, not the first match anywhere in its tree.
 	case *url.Error:
 		cause, changed := sanitize(e.Err)
+		// net/http quotes an invalid Location in plain text before CheckRedirect runs.
+		if cause != nil && strings.HasPrefix(cause.Error(), "failed to parse Location header ") {
+			cause, changed = errors.New("invalid redirect location"), true
+		}
 		endpoint := e.URL
 		if i := strings.IndexAny(endpoint, "?#"); i >= 0 {
 			endpoint = endpoint[:i]
@@ -109,7 +85,7 @@ func sanitize(err error) (error, bool) {
 		}
 	case *azcore.ResponseError:
 		resp := e.RawResponse
-		if resp != nil && resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Query().Has("sig") {
+		if resp != nil && signed(resp.Request) {
 			safe := safeResponse(resp, resp.Request, e.ErrorCode)
 			return &azcore.ResponseError{
 				ErrorCode:   safe.Header.Get("x-ms-error-code"),
