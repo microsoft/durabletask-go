@@ -556,7 +556,11 @@ options.LargePayloads = &api.LargePayloadOptions{
 `blob:v1` tokens. `payload.NewMemoryStore` is only for tests and single-process
 experiments because references are lost on restart. `payload.NewFileStore`
 requires every client and worker to share the same durable filesystem path;
-container-local or other ephemeral storage is not safe.
+container-local or other ephemeral storage is not safe. It syncs each payload
+file and, except on Windows, its directory before returning a reference. On
+Windows, whether the published file survives a crash depends on the filesystem.
+A reference that a memory or file store can't find fails its work item
+permanently (see below).
 
 Identity authentication uses `AccountURL` plus an `azcore.TokenCredential`.
 By default, reads are restricted to the configured
@@ -615,6 +619,20 @@ integrity data; .NET blobs without that metadata remain readable.
 Workers advertise `LARGE_PAYLOADS` only when `LargePayloads` is configured.
 Resolver implementations must treat reference locations as untrusted and enforce
 their own scheme/account/path allow lists.
+
+A worker retries a work item whose payloads it can't store or read because of
+a transient error. It waits before abandoning the work item. A payload error that
+would repeat on every retry fails the work item once with the non-retriable
+error type `LargePayloadPermanentFailure`, as the .NET, Java, and Python SDKs do.
+Permanent errors are a payload above `MaxPayloadBytes`, a malformed, disallowed,
+or missing reference (such as a deleted blob or file), an integrity mismatch,
+and Azure Blob 4xx responses other than 408, 409, and 429 (for example, 403
+when the identity lacks a storage role). An orchestration fails and keeps the
+entity unlocks it already emitted. An activity fails. An entity batch keeps the
+entity's previous state, discards its actions, and fails its operations, because
+DTS redelivers a batch that fails as a whole. Other store errors are retried. A
+custom store reports a permanent error by wrapping `api.ErrLargePayloadTooLarge`,
+`api.ErrLargePayloadReference`, or `api.ErrLargePayloadIntegrity`.
 
 ## Worker lifecycle
 

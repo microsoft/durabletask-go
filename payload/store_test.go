@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/largepayload"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,6 +26,17 @@ func TestMemoryStoreRoundTripCopiesPayload(t *testing.T) {
 	again, err := store.Resolve(context.Background(), location)
 	require.NoError(t, err)
 	require.Equal(t, []byte("payload"), again)
+}
+
+func TestMemoryStoreReportsUnknownReferencesAsPermanent(t *testing.T) {
+	location, err := NewMemoryStore().Store(context.Background(), []byte("payload"))
+	require.NoError(t, err)
+	// A reference from another process or store instance can never resolve.
+	for _, unknown := range []string{location, "file://sha256/abc"} {
+		_, err = NewMemoryStore().Resolve(context.Background(), unknown)
+		require.ErrorIs(t, err, api.ErrLargePayloadReference)
+		require.True(t, largepayload.IsPermanent(err))
+	}
 }
 
 func TestFileStoreRoundTripAndLimit(t *testing.T) {
@@ -58,11 +70,34 @@ func TestFileStoreRejectsCorruptedContent(t *testing.T) {
 			resolved, err := store.Resolve(context.Background(), location)
 			require.ErrorIs(t, err, api.ErrLargePayloadIntegrity)
 			require.Nil(t, resolved)
-			reused, err := store.Store(context.Background(), original)
-			require.ErrorIs(t, err, api.ErrLargePayloadIntegrity)
-			require.Empty(t, reused)
+			repaired, err := store.Store(context.Background(), original)
+			require.NoError(t, err)
+			require.Equal(t, location, repaired)
+			resolved, err = store.Resolve(context.Background(), location)
+			require.NoError(t, err)
+			require.Equal(t, original, resolved)
 		})
 	}
+}
+
+func TestFileStoreReportsMissingPayloadAsInvalidReference(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "payloads")
+	store, err := NewFileStore(root)
+	require.NoError(t, err)
+	location, err := store.Store(context.Background(), []byte("payload"))
+	require.NoError(t, err)
+	hash, err := parseFileLocation(location)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(root, hash+".payload")))
+
+	_, err = store.Resolve(context.Background(), location)
+	require.ErrorIs(t, err, api.ErrLargePayloadReference)
+
+	// A missing root, such as an unmounted share, may recover.
+	require.NoError(t, os.Remove(root))
+	_, err = store.Resolve(context.Background(), location)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NotErrorIs(t, err, api.ErrLargePayloadReference)
 }
 
 func TestFileStoreVerifiedReuseAndCancellation(t *testing.T) {

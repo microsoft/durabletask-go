@@ -56,10 +56,15 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 	location := "file://sha256/" + hash
 	path := filepath.Join(s.root, hash+".payload")
 	if _, err := os.Stat(path); err == nil {
-		if _, err := s.Resolve(ctx, location); err != nil {
-			return "", fmt.Errorf("failed to verify existing payload file: %w", err)
+		_, verifyErr := s.Resolve(ctx, location)
+		if verifyErr == nil {
+			return s.syncPublished(location)
 		}
-		return location, nil
+		// A crash can leave a truncated file under the hash name. It can never
+		// verify, so replace it with the payload being stored.
+		if !isCorruptPayloadFile(verifyErr) {
+			return "", fmt.Errorf("failed to verify existing payload file: %w", verifyErr)
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("failed to inspect payload file: %w", err)
 	}
@@ -78,6 +83,12 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 		_ = temp.Close()
 		return "", fmt.Errorf("failed to write payload file: %w", err)
 	}
+	// Flush the contents before the rename publishes them, so a crash can't
+	// leave a short file under the hash name.
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return "", fmt.Errorf("failed to sync payload file: %w", err)
+	}
 	if err := temp.Close(); err != nil {
 		return "", fmt.Errorf("failed to close payload file: %w", err)
 	}
@@ -89,9 +100,21 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 			if _, verifyErr := s.Resolve(ctx, location); verifyErr != nil {
 				return "", fmt.Errorf("failed to verify existing payload file: %w", verifyErr)
 			}
-			return location, nil
+			return s.syncPublished(location)
 		}
 		return "", fmt.Errorf("failed to publish payload file: %w", err)
+	}
+	return s.syncPublished(location)
+}
+
+// syncPublished makes the payload file's directory entry durable before Store
+// returns its reference. It also runs when Store reuses an existing file,
+// because an earlier Store may have crashed before the entry was synced.
+// Windows doesn't support syncing a directory, so there the rename's
+// durability depends on the filesystem.
+func (s *FileStore) syncPublished(location string) (string, error) {
+	if err := syncDirectory(s.root); err != nil {
+		return "", fmt.Errorf("failed to sync payload directory: %w", err)
 	}
 	return location, nil
 }
@@ -107,6 +130,13 @@ func (s *FileStore) Resolve(ctx context.Context, location string) ([]byte, error
 	}
 	file, err := os.Open(filepath.Join(s.root, hash+".payload"))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Only a missing file under a reachable root means the payload is
+			// gone. A missing root, such as an unmounted share, can recover.
+			if _, rootErr := os.Stat(s.root); rootErr == nil {
+				return nil, fmt.Errorf("%w: payload file %s.payload was not found", api.ErrLargePayloadReference, hash)
+			}
+		}
 		return nil, fmt.Errorf("failed to open payload file: %w", err)
 	}
 	defer file.Close() //nolint:errcheck // read-only file cleanup
@@ -128,15 +158,19 @@ func (s *FileStore) Resolve(ctx context.Context, location string) ([]byte, error
 	return payload, nil
 }
 
+func isCorruptPayloadFile(err error) bool {
+	return errors.Is(err, api.ErrLargePayloadIntegrity) || errors.Is(err, api.ErrLargePayloadTooLarge)
+}
+
 func parseFileLocation(location string) (string, error) {
 	const prefix = "file://sha256/"
 	if !strings.HasPrefix(location, prefix) {
-		return "", errors.New("invalid file payload location")
+		return "", fmt.Errorf("%w: invalid file payload location", api.ErrLargePayloadReference)
 	}
 	hash := strings.TrimPrefix(location, prefix)
 	decoded, err := hex.DecodeString(hash)
 	if err != nil || len(decoded) != sha256.Size {
-		return "", errors.New("invalid file payload hash")
+		return "", fmt.Errorf("%w: invalid file payload hash", api.ErrLargePayloadReference)
 	}
 	return hash, nil
 }
