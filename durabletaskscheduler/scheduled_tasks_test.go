@@ -518,7 +518,7 @@ func TestCreateReactivatesPausedSchedule(t *testing.T) {
 	ctx := &task.EntityContext{ID: api.NewEntityID(ScheduleEntityName, "daily")}
 	require.NoError(t, createSchedule(ctx, &state, ScheduleCreationOptions{
 		ScheduleID: "daily", OrchestrationName: "Backup", Interval: time.Hour,
-	}))
+	}, ""))
 	require.Equal(t, ScheduleStatusActive, state.Status)
 	require.Equal(t, now.Add(-time.Hour).Unix(), state.ScheduleCreatedAt.Unix())
 }

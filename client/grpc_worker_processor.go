@@ -725,8 +725,12 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 		w.logger.Error("task executor does not support entity work items")
 		return w.abandonEntity(ctx, client, completionToken)
 	}
+	entityCtx := dttrace.WithEntityBatch(ctx, batchTrace)
+	if w.options.largePayloads != nil {
+		entityCtx = largepayload.WithExternalization(entityCtx)
+	}
 	entityStartedAt := time.Now()
-	result, err := executeEntitySafely(dttrace.WithEntityBatch(ctx, batchTrace), executor, batch)
+	result, err := executeEntitySafely(entityCtx, executor, batch)
 	entityEndedAt := time.Now()
 	if err != nil {
 		if entityProcessingCanceled(ctx, err) {

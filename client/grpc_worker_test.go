@@ -1871,3 +1871,39 @@ func TestFailOversizedOrchestratorResponseIdentifiesOversizedAction(t *testing.T
 	require.Contains(t, failure.GetErrorMessage(), "action 42")
 	require.Contains(t, failure.GetErrorMessage(), "large-payload externalization")
 }
+
+func TestTaskHubGrpcWorkerMarksEntityExternalization(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options []TaskHubGrpcWorkerOption
+		want    bool
+	}{
+		{name: "without large payloads"},
+		{
+			name: "with large payloads",
+			options: []TaskHubGrpcWorkerOption{WithWorkerLargePayloads(&api.LargePayloadOptions{
+				Store:    payload.NewMemoryStore(),
+				Resolver: payload.NewMemoryStore(),
+			})},
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := new(fakeSchedulerClient)
+			worker := newFakeWorker(t, client, tc.options...)
+			var marked *bool
+			worker.executor = &recordingExecutor{
+				executeEntity: func(ctx context.Context, _ *protos.EntityBatchRequest) (*protos.EntityBatchResult, error) {
+					enabled := largepayload.ExternalizationEnabled(ctx)
+					marked = &enabled
+					return &protos.EntityBatchResult{Results: []*protos.OperationResult{{
+						ResultType: &protos.OperationResult_Success{Success: &protos.OperationResultSuccess{}},
+					}}}, nil
+				},
+			}
+			worker.processEntityV2(context.Background(), client, "token", newFakeEntitySignalRequest("run", nil))
+			require.NotNil(t, marked)
+			require.Equal(t, tc.want, *marked)
+		})
+	}
+}

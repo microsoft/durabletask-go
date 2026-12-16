@@ -16,8 +16,14 @@ import (
 	"github.com/microsoft/durabletask-go/api"
 	durabletaskclient "github.com/microsoft/durabletask-go/client"
 	"github.com/microsoft/durabletask-go/internal/helpers"
+	"github.com/microsoft/durabletask-go/internal/largepayload"
+	"github.com/microsoft/durabletask-go/internal/protos"
 	"github.com/microsoft/durabletask-go/internal/tagcodec"
 	"github.com/microsoft/durabletask-go/task"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 const (
@@ -742,7 +748,7 @@ func scheduleEntityWithDefaultVersion(ctx *task.EntityContext, defaultVersion st
 		if err := ctx.GetInput(&options); err != nil {
 			return nil, err
 		}
-		if err := createSchedule(ctx, &state, options); err != nil {
+		if err := createSchedule(ctx, &state, options, defaultVersion); err != nil {
 			return nil, err
 		}
 	case strings.EqualFold(ctx.Operation, updateScheduleOperation):
@@ -750,7 +756,7 @@ func scheduleEntityWithDefaultVersion(ctx *task.EntityContext, defaultVersion st
 		if err := ctx.GetInput(&options); err != nil {
 			return nil, err
 		}
-		if err := updateSchedule(ctx, &state, options); err != nil {
+		if err := updateSchedule(ctx, &state, options, defaultVersion); err != nil {
 			return nil, err
 		}
 	case strings.EqualFold(ctx.Operation, pauseScheduleOperation):
@@ -783,7 +789,7 @@ func scheduleEntityWithDefaultVersion(ctx *task.EntityContext, defaultVersion st
 	return nil, nil
 }
 
-func createSchedule(ctx *task.EntityContext, state *scheduleState, options ScheduleCreationOptions) error {
+func createSchedule(ctx *task.EntityContext, state *scheduleState, options ScheduleCreationOptions, defaultVersion string) error {
 	if err := validateCreation(options); err != nil {
 		return err
 	}
@@ -792,23 +798,25 @@ func createSchedule(ctx *task.EntityContext, state *scheduleState, options Sched
 		return err
 	}
 	now := scheduleNow(ctx)
-	createdAt := state.ScheduleCreatedAt
-	lastRunAt := state.LastRunAt
-	*state = scheduleState{
+	created := scheduleState{
 		Status:                 ScheduleStatusActive,
 		ExecutionToken:         newExecutionToken(),
-		LastRunAt:              lastRunAt,
+		LastRunAt:              state.LastRunAt,
 		ScheduleCreatedAt:      now,
 		ScheduleLastModifiedAt: now,
 		ScheduleConfiguration:  config,
 	}
-	if !createdAt.IsZero() {
-		state.ScheduleCreatedAt = createdAt
+	if !state.ScheduleCreatedAt.IsZero() {
+		created.ScheduleCreatedAt = state.ScheduleCreatedAt
 	}
+	if err := validateScheduleRunSize(ctx, created, defaultVersion); err != nil {
+		return err
+	}
+	*state = created
 	return signalRun(ctx, config.ScheduleID, state.ExecutionToken, time.Time{})
 }
 
-func updateSchedule(ctx *task.EntityContext, state *scheduleState, options ScheduleUpdateOptions) error {
+func updateSchedule(ctx *task.EntityContext, state *scheduleState, options ScheduleUpdateOptions, defaultVersion string) error {
 	if state.Status != ScheduleStatusActive && state.Status != ScheduleStatusPaused {
 		return invalidTransition(scheduleID(state), state.Status, state.Status, updateScheduleOperation)
 	}
@@ -823,12 +831,17 @@ func updateSchedule(ctx *task.EntityContext, state *scheduleState, options Sched
 	if !changed {
 		return nil
 	}
-	state.ScheduleConfiguration = &config
-	state.ScheduleLastModifiedAt = scheduleNow(ctx)
-	state.ExecutionToken = newExecutionToken()
+	updated := *state
+	updated.ScheduleConfiguration = &config
+	updated.ScheduleLastModifiedAt = scheduleNow(ctx)
+	updated.ExecutionToken = newExecutionToken()
 	if resetNext {
-		state.NextRunAt = time.Time{}
+		updated.NextRunAt = time.Time{}
 	}
+	if err := validateScheduleRunSize(ctx, updated, defaultVersion); err != nil {
+		return err
+	}
+	*state = updated
 	if state.Status == ScheduleStatusActive {
 		return signalRun(ctx, config.ScheduleID, state.ExecutionToken, time.Time{})
 	}
@@ -908,6 +921,40 @@ func signalRun(ctx *task.EntityContext, scheduleID, token string, at time.Time) 
 }
 
 func startScheduleOrchestration(ctx *task.EntityContext, config *scheduleConfiguration, at time.Time, defaultVersion string) error {
+	start, err := newScheduledStart(ctx, config, at, defaultVersion)
+	if err != nil {
+		return err
+	}
+	var options []task.EntityStartOrchestrationOption
+	if start.instanceID != "" {
+		options = append(options, task.WithEntityStartOrchestrationInstanceID(start.instanceID))
+	}
+	if start.input != nil {
+		options = append(options, task.WithRawEntityStartOrchestrationInput(*start.input))
+	}
+	if start.version != nil {
+		options = append(options, task.WithEntityStartOrchestrationVersion(*start.version))
+	}
+	return ctx.StartNewOrchestration(start.name, options...)
+}
+
+// scheduledStart describes the orchestration a schedule run starts. Runs and
+// the creation-time size preflight both build it, so they carry the same
+// payloads.
+type scheduledStart struct {
+	name string
+	// instanceID is empty when the entity generates the instance ID.
+	instanceID string
+	input      *string
+	version    *string
+}
+
+func newScheduledStart(
+	ctx *task.EntityContext,
+	config *scheduleConfiguration,
+	at time.Time,
+	defaultVersion string,
+) (scheduledStart, error) {
 	instanceID := scheduledOrchestrationInstanceID(config.ScheduleID, config.OrchestrationInstanceID, at)
 	version := config.OrchestrationVersion
 	if version == "" {
@@ -925,24 +972,132 @@ func startScheduleOrchestration(ctx *task.EntityContext, config *scheduleConfigu
 		}
 		payload, err := ctx.SerializeInput(request)
 		if err != nil {
-			return fmt.Errorf("failed to serialize scheduled orchestration request: %w", err)
+			return scheduledStart{}, fmt.Errorf("failed to serialize scheduled orchestration request: %w", err)
 		}
-		return ctx.StartNewOrchestration(
-			ExecuteScheduledTaskOrchestratorName,
-			task.WithRawEntityStartOrchestrationInput(payload),
-			task.WithEntityStartOrchestrationVersion(task.UnversionedTaskVersion),
-		)
+		unversioned := task.UnversionedTaskVersion
+		return scheduledStart{
+			name:    ExecuteScheduledTaskOrchestratorName,
+			input:   &payload,
+			version: &unversioned,
+		}, nil
 	}
-	options := []task.EntityStartOrchestrationOption{
-		task.WithEntityStartOrchestrationInstanceID(instanceID),
-	}
+	start := scheduledStart{name: config.OrchestrationName, instanceID: instanceID}
 	if config.OrchestrationInput != "" {
-		options = append(options, task.WithRawEntityStartOrchestrationInput(config.OrchestrationInput))
+		input := config.OrchestrationInput
+		start.input = &input
 	}
 	if version != "" {
-		options = append(options, task.WithEntityStartOrchestrationVersion(version))
+		start.version = &version
 	}
-	return ctx.StartNewOrchestration(config.OrchestrationName, options...)
+	return start, nil
+}
+
+// maxScheduleRunResultBytes bounds the entity batch result of one schedule run.
+// It keeps the same headroom below the Durable Task Scheduler's 4 MiB message
+// limit as the worker's orchestrator completion bound, which covers the
+// completion token and routing metadata the worker adds to the result.
+const maxScheduleRunResultBytes = durabletaskclient.DefaultMaxOrchestratorCompletionBytes
+
+// validateScheduleRunSize rejects a schedule whose runs could never be
+// delivered. Each run saves the schedule, which retains the orchestration
+// input, and starts the target with the same input in one entity batch result,
+// so an input that fits a creation request can still exceed the message limit
+// on every run. When the worker externalizes large payloads, it moves both
+// copies out of the message instead.
+func validateScheduleRunSize(
+	ctx *task.EntityContext,
+	state scheduleState,
+	defaultVersion string,
+) error {
+	if largepayload.ExternalizationEnabled(ctx.Context()) {
+		return nil
+	}
+	size, err := scheduleRunResultSize(ctx, state, defaultVersion)
+	if err != nil {
+		return err
+	}
+	if size > maxScheduleRunResultBytes {
+		return &ScheduleValidationError{Message: fmt.Sprintf(
+			"each run of this schedule would produce a %d-byte entity result, which exceeds the %d-byte message limit; "+
+				"the schedule stores the orchestration input and also sends it to every run, so reduce the input "+
+				"or configure large-payload externalization",
+			size, maxScheduleRunResultBytes,
+		)}
+	}
+	return nil
+}
+
+// scheduleRunResultSize measures the entity batch result that runSchedule
+// produces when a run starts the target orchestration: the updated schedule
+// state, the start action, and the signal for the next run.
+func scheduleRunResultSize(ctx *task.EntityContext, state scheduleState, defaultVersion string) (int, error) {
+	config := state.ScheduleConfiguration
+	// The latest instant the schedule can represent has the longest timestamp
+	// encoding, so the measured state is never smaller than a real run's.
+	at := maxScheduleTime
+	state.LastRunAt = at
+	state.NextRunAt = at
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		return 0, fmt.Errorf("failed to serialize schedule state: %w", err)
+	}
+	start, err := newScheduledStart(ctx, config, at, defaultVersion)
+	if err != nil {
+		return 0, err
+	}
+	instanceID := start.instanceID
+	if instanceID == "" {
+		// Entity-generated instance IDs are hex-encoded UUIDs.
+		instanceID = strings.Repeat("0", 32)
+	}
+	token, err := ctx.SerializeInput(state.ExecutionToken)
+	if err != nil {
+		return 0, fmt.Errorf("failed to serialize schedule execution token: %w", err)
+	}
+	traceContext := helpers.TraceContextFromSpanContext(trace.SpanContextFromContext(ctx.Context()))
+	requestTime := timestamppb.New(at)
+	startAction := &protos.StartNewOrchestrationAction{
+		InstanceId:         instanceID,
+		Name:               start.name,
+		RequestTime:        requestTime,
+		ParentTraceContext: traceContext,
+	}
+	if start.input != nil {
+		startAction.Input = wrapperspb.String(*start.input)
+	}
+	if start.version != nil {
+		startAction.Version = wrapperspb.String(*start.version)
+	}
+	result := &protos.EntityBatchResult{
+		Results: []*protos.OperationResult{{
+			ResultType: &protos.OperationResult_Success{Success: &protos.OperationResultSuccess{
+				StartTimeUtc: requestTime,
+				EndTimeUtc:   requestTime,
+			}},
+		}},
+		Actions: []*protos.OperationAction{
+			{
+				Id:                  0,
+				OperationActionType: &protos.OperationAction_StartNewOrchestration{StartNewOrchestration: startAction},
+			},
+			{
+				Id: 1,
+				OperationActionType: &protos.OperationAction_SendSignal{SendSignal: &protos.SendSignalAction{
+					InstanceId:         scheduleEntityID(config.ScheduleID).String(),
+					Name:               runScheduleOperation,
+					Input:              wrapperspb.String(token),
+					RequestTime:        requestTime,
+					ScheduledTime:      requestTime,
+					ParentTraceContext: traceContext,
+				}},
+			},
+		},
+		EntityState: wrapperspb.String(string(stateJSON)),
+		OperationInfos: []*protos.OperationInfo{{
+			RequestId: uuid.NewString(),
+		}},
+	}
+	return proto.Size(result), nil
 }
 
 func scheduledOrchestrationInstanceID(scheduleID, instanceID string, at time.Time) string {

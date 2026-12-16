@@ -502,6 +502,13 @@ orchestrator because the entity-start wire action cannot carry them directly.
 Explicit work-item filters must include the `Schedule` entity and both system
 orchestrators; auto filters include them from the registry.
 
+Each run stores the schedule, including its orchestration input, and starts the
+target with that input in the same message, so a run carries the input twice.
+`Create` and `Update` fail with `ErrScheduleValidation` when a run would exceed
+the 4 MiB message limit, unless the worker that owns the schedule externalizes
+large payloads. Unlike the .NET and Python SDKs, which accept the schedule and
+fail every run, the Go worker rejects it up front.
+
 ### Data converters
 
 Set `Options.DataConverter` to configure one `api.DataConverter` for the DTS
