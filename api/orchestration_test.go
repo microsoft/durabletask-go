@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/microsoft/durabletask-go/internal/protos"
@@ -112,5 +113,33 @@ func Test_API_OrchestrationMetadata_RunningAndCompleteStatuses(t *testing.T) {
 		metadata := &OrchestrationMetadata{RuntimeStatus: status}
 		require.Falsef(t, metadata.IsComplete(), "status %v should not be complete", status)
 		require.Truef(t, metadata.IsRunning(), "status %v should be running", status)
+	}
+}
+
+func Test_API_OrchestrationMetadata_JSONRoundTripsKnownAndUnknownStatuses(t *testing.T) {
+	statuses := []protos.OrchestrationStatus{
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED,
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_SUSPENDED,
+		protos.OrchestrationStatus(99),
+	}
+	for _, status := range statuses {
+		encoded, err := json.Marshal(&OrchestrationMetadata{InstanceID: "abc", RuntimeStatus: status})
+		require.NoError(t, err)
+
+		var decoded OrchestrationMetadata
+		require.NoError(t, json.Unmarshal(encoded, &decoded))
+		require.Equal(t, status, decoded.RuntimeStatus)
+	}
+
+	encoded, err := json.Marshal(&OrchestrationMetadata{RuntimeStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED})
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"status":"COMPLETED"`)
+}
+
+func Test_API_OrchestrationMetadata_UnmarshalRejectsUnknownStatusName(t *testing.T) {
+	for _, status := range []string{"Completed", "", "BOGUS", "0"} {
+		payload := `{"id":"abc","name":"n","status":"` + status + `","createdAt":"2024-01-01T00:00:00Z","lastUpdatedAt":"2024-01-01T00:00:00Z"}`
+		var decoded OrchestrationMetadata
+		require.ErrorContainsf(t, json.Unmarshal([]byte(payload), &decoded), "status", "status %q", status)
 	}
 }
