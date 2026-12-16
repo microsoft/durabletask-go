@@ -940,6 +940,74 @@ func TestWorkerRetiredConnectionDoesNotRunParkedWorkItem(t *testing.T) {
 	})
 }
 
+// heldCancellationStream models a transport that is slow to report its own
+// cancellation: after the stream context ends, Recv returns only once hold is
+// closed.
+type heldCancellationStream struct {
+	*fakeWorkItemsStream
+	hold chan struct{}
+}
+
+func (s *heldCancellationStream) Recv() (*protos.WorkItem, error) {
+	select {
+	case result := <-s.results:
+		return result.item, result.err
+	case <-s.ctx.Done():
+		<-s.hold
+		return nil, s.ctx.Err()
+	}
+}
+
+func TestWorkerSilenceTimeoutFencesParkedWorkItemBeforeRecvReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(2)
+		fake := &fakeSchedulerClient{stream: stream}
+		held := &heldCancellationStream{fakeWorkItemsStream: stream, hold: make(chan struct{})}
+		client := &openingSchedulerClient{
+			fakeSchedulerClient: fake,
+			open: func(ctx context.Context) (protos.TaskHubSidecarService_GetWorkItemsClient, error) {
+				fake.mu.Lock()
+				stream.ctx = ctx
+				fake.mu.Unlock()
+				return held, nil
+			},
+		}
+		worker := newFakeWorker(t, fake, WithMaxConcurrentActivityWorkItems(1))
+		worker.clientFactory = func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+			return client, nil, nil
+		}
+		activities := newBlockingActivities(t)
+		worker.executor = &recordingExecutor{executeActivity: activities.execute}
+		require.NoError(t, worker.Start(context.Background()))
+		t.Cleanup(func() {
+			activities.releaseAll()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, worker.Shutdown(ctx))
+		})
+		var holdOnce sync.Once
+		releaseHold := func() { holdOnce.Do(func() { close(held.hold) }) }
+		t.Cleanup(releaseHold)
+
+		stream.results <- completionTestActivity("first")
+		require.Equal(t, "first", awaitCompletionTest(t, activities.started))
+		stream.results <- completionTestActivity("parked")
+		synctest.Wait()
+		require.Empty(t, stream.results)
+
+		// The silence timeout cancels the stream, releasing the parked
+		// delivery's lease, but Recv has not reported the cancellation yet.
+		time.Sleep(2 * worker.options.silentDisconnectTimeout)
+		synctest.Wait()
+		require.Error(t, stream.ctx.Err())
+
+		activities.release("first")
+		requireNoActivityStart(t, activities, "parked work ran after the silence timeout released its lease")
+		releaseHold()
+		requireNoActivityStart(t, activities, "parked work ran after the silence timeout released its lease")
+	})
+}
+
 func TestWorkerOverflowDispatchUsesFreedParking(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		stream := newFakeWorkItemStream(4)

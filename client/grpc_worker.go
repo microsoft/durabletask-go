@@ -644,6 +644,9 @@ func (c *grpcWorkerConnection) expireSilence(intakeCtx context.Context) {
 	// Claim cancellation before touching the transport. A late settlement
 	// failure cannot drain a stream whose leases are already being released.
 	c.silenceExpired = true
+	// Fence parked work before the leases are released: Recv may not report
+	// the cancellation, and retireConnection may not run, until much later.
+	c.markRetiredLocked()
 	c.cancelStream()
 }
 
@@ -670,6 +673,10 @@ func (c *grpcWorkerConnection) retiredSignal() <-chan struct{} {
 func (c *grpcWorkerConnection) markRetired() {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
+	c.markRetiredLocked()
+}
+
+func (c *grpcWorkerConnection) markRetiredLocked() {
 	if c.retired == nil {
 		c.retired = make(chan struct{})
 	}
@@ -1551,8 +1558,9 @@ func workItemFiltersToProto(filters *WorkItemFilters) *protos.WorkItemFilters {
 }
 
 func (w *TaskHubGrpcWorker) retireConnection(run *grpcWorkerRun, connection *grpcWorkerConnection) <-chan struct{} {
-	connection.cancelStream()
+	// Fence parked work before canceling the stream releases its leases.
 	connection.markRetired()
+	connection.cancelStream()
 	done := make(chan struct{})
 	run.retired.Add(1)
 	go func() {

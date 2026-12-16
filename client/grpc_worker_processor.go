@@ -293,9 +293,14 @@ func (w *TaskHubGrpcWorker) parkWorkItem(
 	defer func() { <-parking }()
 	select {
 	case slots <- struct{}{}:
+		if connection.isRetired() {
+			<-slots
+			w.releaseRetiredParkedWorkItem(run, connection)
+			return
+		}
 		_ = w.startWorkItem(run, connection, slots, abandon, process)
 	case <-connection.retiredSignal():
-		connection.finishWorkItem(run)
+		w.releaseRetiredParkedWorkItem(run, connection)
 	case <-connection.recoveryRequested:
 		connection.finishWorkItem(run)
 	case <-run.intakeCtx.Done():
@@ -304,8 +309,13 @@ func (w *TaskHubGrpcWorker) parkWorkItem(
 	}
 }
 
+func (w *TaskHubGrpcWorker) releaseRetiredParkedWorkItem(run *grpcWorkerRun, connection *grpcWorkerConnection) {
+	w.logger.Debug("parked work item released without running because its stream's lease ended; the backend redelivers it")
+	connection.finishWorkItem(run)
+}
+
 // startWorkItem runs process for a work item that holds a slot. The checks
-// cover retirement, cancellation, and recovery racing a free slot.
+// cover cancellation and recovery racing a free slot.
 func (w *TaskHubGrpcWorker) startWorkItem(
 	run *grpcWorkerRun,
 	connection *grpcWorkerConnection,
@@ -313,11 +323,6 @@ func (w *TaskHubGrpcWorker) startWorkItem(
 	abandon func(context.Context),
 	process func(context.Context) workItemSettlement,
 ) error {
-	if connection.isRetired() {
-		<-slots
-		connection.finishWorkItem(run)
-		return nil
-	}
 	if err := run.intakeCtx.Err(); err != nil {
 		<-slots
 		defer connection.finishWorkItem(run)
