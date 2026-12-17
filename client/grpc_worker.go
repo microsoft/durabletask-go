@@ -485,6 +485,9 @@ func addUnversionedTaskNames(
 
 // WithWorkItemFilters restricts orchestration/activity names and versions and entity names accepted by the worker.
 // A nil per-kind list means no restriction for that kind. RejectAll* explicitly rejects a kind.
+// If any kind is unrestricted, the worker sends no filters to the service and
+// abandons work items that don't match after a short delay, so other workers on
+// the task hub can take them.
 func WithWorkItemFilters(filters *WorkItemFilters) TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		options.workItemFiltersConfigured = true
@@ -503,6 +506,16 @@ func WithWorkItemFilters(filters *WorkItemFilters) TaskHubGrpcWorkerOption {
 
 // WithAutoWorkItemFilters derives task-name and task-version filters from the registry.
 // Explicit [WithWorkItemFilters] configuration takes precedence.
+//
+// If the registry has a wildcard ("*") orchestrator, activity or entity, that
+// kind is unrestricted: the worker accepts every work item of that kind and
+// handles it exactly like a worker without filters, including the configured
+// version policy. Because DTS can't leave one kind unrestricted, the worker
+// then sends no filters to the service and applies the other kinds' filters
+// locally, abandoning mismatches after a short delay. Mixed-version
+// deployments that rely on filters to route versions of the wildcard kind
+// shouldn't combine a wildcard handler with automatic filters; use
+// [WithWorkItemFilters] instead.
 func WithAutoWorkItemFilters() TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		options.autoWorkItemFilters = true
@@ -869,6 +882,12 @@ func (options taskHubGrpcWorkerOptions) executorOptions() []task.TaskExecutorOpt
 	return executorOptions
 }
 
+func hasWildcardTask(registrations []task.TaskRegistration) bool {
+	return slices.ContainsFunc(registrations, func(registration task.TaskRegistration) bool {
+		return registration.Name == "*"
+	})
+}
+
 func workItemFiltersFromRegistry(
 	snapshot task.TaskRegistrySnapshot,
 	versioning *task.VersioningOptions,
@@ -894,28 +913,23 @@ func workItemFiltersFromRegistry(
 	}
 }
 
+// validateAutoFilters checks the registrations that automatic filters
+// restrict. A kind with a wildcard registration is left unrestricted and
+// handled like an unfiltered worker, so it isn't checked.
 func validateAutoFilters(
 	snapshot task.TaskRegistrySnapshot,
 	versioning *task.VersioningOptions,
 ) error {
-	if versioning == nil {
+	if versioning == nil || versioning.MatchStrategy != task.VersionMatchStrict {
 		return nil
 	}
-	if versioning.MatchStrategy == task.VersionMatchCurrentOrOlder {
-		for _, registrations := range [][]task.TaskRegistration{snapshot.Orchestrators, snapshot.Activities} {
-			for _, registration := range registrations {
-				if registration.Name == "*" {
-					return fmt.Errorf("automatic current-or-older filters require named registrations; configure explicit work-item filters for wildcard handlers")
-				}
-			}
+	if !hasWildcardTask(snapshot.Orchestrators) {
+		if err := validateStrictRegistrations("orchestrator", snapshot.Orchestrators, versioning.Version); err != nil {
+			return err
 		}
-		return nil
 	}
-	if versioning.MatchStrategy != task.VersionMatchStrict {
+	if hasWildcardTask(snapshot.Activities) {
 		return nil
-	}
-	if err := validateStrictRegistrations("orchestrator", snapshot.Orchestrators, versioning.Version); err != nil {
-		return err
 	}
 	return validateStrictRegistrations("activity", snapshot.Activities, versioning.Version)
 }
@@ -1465,8 +1479,16 @@ func rejectDuplicateFilterNames(kind string, filters []WorkItemFilter) error {
 	return nil
 }
 
+// workItemFiltersToProto returns nil when any kind is unrestricted. DTS
+// delivers nothing of a kind whose list is empty while another kind's list
+// isn't, and the protocol can't express "unrestricted" for one kind, so such
+// a worker sends no filters and relies on the local check in
+// matchesWorkItemFilters and matchesEntityWorkItemFilters.
 func workItemFiltersToProto(filters *WorkItemFilters) *protos.WorkItemFilters {
-	if filters == nil {
+	if filters == nil ||
+		(!filters.RejectAllOrchestrations && len(filters.Orchestrations) == 0) ||
+		(!filters.RejectAllActivities && len(filters.Activities) == 0) ||
+		(!filters.RejectAllEntities && len(filters.Entities) == 0) {
 		return nil
 	}
 	result := &protos.WorkItemFilters{

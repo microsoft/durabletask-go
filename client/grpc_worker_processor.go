@@ -997,6 +997,7 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 	}
 	if !matchesEntityWorkItemFilters(w.options.workItemFilters, entityID.Name) {
 		w.logger.Warnf("%s: entity work item does not match configured filters; abandoning it", request.GetInstanceId())
+		_ = w.wait(ctx, w.options.reconnectBaseDelay)
 		return w.abandonEntity(ctx, client, completionToken)
 	}
 	var batchTrace *dttrace.EntityBatch

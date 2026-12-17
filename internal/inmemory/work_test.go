@@ -1157,12 +1157,17 @@ func TestWorkItemFiltersMatchWorkerSemantics(t *testing.T) {
 	inst := &instance{name: "MyOrchestrator", version: wrapperspb.String("V1")}
 	activity := &protos.ActivityRequest{Name: "MyActivity", Version: wrapperspb.String("V1")}
 
-	require.True(t, matchesOrchestrationFilter(&protos.WorkItemFilters{
+	// Matches the DTS emulator; see TestDTSParityEmptyWorkItemFilterKind.
+	require.False(t, matchesOrchestrationFilter(&protos.WorkItemFilters{
 		Activities: []*protos.ActivityFilter{{Name: "unrelated"}},
-	}, inst), "an empty orchestration filter must not filter out orchestrations")
-	require.True(t, matchesActivityFilter(&protos.WorkItemFilters{
+	}, inst), "an empty orchestration list admits no orchestrations when another kind is filtered")
+	require.False(t, matchesActivityFilter(&protos.WorkItemFilters{
 		Orchestrations: []*protos.OrchestrationFilter{{Name: "unrelated"}},
-	}, activity), "an empty activity filter must not filter out activities")
+	}, activity), "an empty activity list admits no activities when another kind is filtered")
+	require.True(t, matchesOrchestrationFilter(&protos.WorkItemFilters{}, inst),
+		"filters with every list empty are unrestricted")
+	require.True(t, matchesActivityFilter(&protos.WorkItemFilters{}, activity),
+		"filters with every list empty are unrestricted")
 	require.True(t, matchesOrchestrationFilter(&protos.WorkItemFilters{
 		Orchestrations: []*protos.OrchestrationFilter{{Name: "myorchestrator", Versions: []string{"v1"}}},
 	}, inst), "orchestration names and versions should match case-insensitively")
