@@ -931,7 +931,7 @@ The DTS emulator supplies a local task hub. Use it for development and for the e
 
 ```bash
 docker run -d -p 8080:8080 -p 8082:8082 \
-  -e DTS_TASK_HUB_NAMES=default \
+  -e DTS_TASK_HUB_NAMES=default,filters \
   mcr.microsoft.com/dts/dts-emulator:latest
 docker run -d -p 10000:10000 mcr.microsoft.com/azure-storage/azurite:3.37.0
 ```
@@ -943,6 +943,7 @@ The end-to-end tests read these environment variables. The tests skip themselves
 | `DTS_CONNECTION_STRING` | A full connection string. This variable has priority over the two variables below. |
 | `DTS_EMULATOR_ENDPOINT` | The gRPC endpoint of the emulator, for example `http://127.0.0.1:8080`. |
 | `DTS_TASK_HUB` | The task hub name for `DTS_EMULATOR_ENDPOINT`. The default value is `default`. |
+| `DTS_FILTER_TASK_HUB` | A separate task hub for the work-item filter tests. It overrides the task hub of the two variables above for those tests only. The tests skip themselves without it. |
 | `AZURITE_CONNECTION_STRING` | An Azure Storage connection string for the blob payload tests and the history-export tests. |
 
 For `AZURITE_CONNECTION_STRING`, use the development credentials from the [Azurite documentation](https://learn.microsoft.com/azure/storage/common/storage-use-azurite#well-known-storage-account-and-key).
@@ -950,6 +951,7 @@ For `AZURITE_CONNECTION_STRING`, use the development credentials from the [Azuri
 ```bash
 DTS_EMULATOR_ENDPOINT="http://127.0.0.1:8080" \
 DTS_TASK_HUB="default" \
+DTS_FILTER_TASK_HUB="filters" \
 AZURITE_CONNECTION_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=<azurite-account-key>;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;" \
 go test ./... -count=1
 ```

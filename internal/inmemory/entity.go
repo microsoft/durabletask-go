@@ -370,7 +370,7 @@ func (s *Server) nextEntityWorkItemLocked(filters *protos.WorkItemFilters, strea
 }
 
 func matchesEntityFilter(filters *protos.WorkItemFilters, name string) bool {
-	if filters == nil || len(filters.GetEntities()) == 0 {
+	if unfiltered(filters) {
 		return true
 	}
 	return slices.ContainsFunc(filters.GetEntities(), func(f *protos.EntityFilter) bool {

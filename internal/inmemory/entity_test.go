@@ -93,10 +93,11 @@ func TestEntityWorkItemFilters(t *testing.T) {
 		want    bool
 	}{
 		{"nil", nil, true},
+		{"all kinds empty", &protos.WorkItemFilters{}, true},
 		{"other work kinds", &protos.WorkItemFilters{
 			Orchestrations: []*protos.OrchestrationFilter{{Name: "orchestration"}},
 			Activities:     []*protos.ActivityFilter{{Name: "activity"}},
-		}, true},
+		}, false},
 		{"matching", &protos.WorkItemFilters{Entities: []*protos.EntityFilter{{Name: "Counter"}}}, true},
 		{"different", &protos.WorkItemFilters{Entities: []*protos.EntityFilter{{Name: "other"}}}, false},
 		{"reject all", &protos.WorkItemFilters{Entities: []*protos.EntityFilter{{Name: helpers.RejectAllWorkItemFilterName}}}, false},

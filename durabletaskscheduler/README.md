@@ -437,6 +437,13 @@ filters can leave a task pending indefinitely when no worker advertises it,
 whereas unfiltered delivery produces a deterministic task-not-found failure.
 Auto-generated filters reject task kinds with no registrations and validate
 that strict worker versions can resolve every advertised logical name.
+A wildcard (`"*"`) orchestrator, activity or entity turns automatic filters off:
+the worker sends no filters and handles every work item like an unfiltered
+worker, including its version policy. Don't combine a wildcard handler with
+automatic filters if you rely on filters to route versions between workers.
+Explicit filters that leave any kind unrestricted (a nil list) are also not sent
+to DTS. The worker then abandons nonmatching work items after a short delay so
+another worker can take them.
 Capability advertisement is explicit: history streaming is enabled by default,
 while scheduled tasks use `durabletaskscheduler.WithScheduledTasks()`. Streamed
 history accumulation is bounded to 100,000 events and 64 MiB by default; use

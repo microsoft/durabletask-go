@@ -483,6 +483,9 @@ func addUnversionedTaskNames(
 
 // WithWorkItemFilters restricts orchestration/activity names and versions and entity names accepted by the worker.
 // A nil per-kind list means no restriction for that kind. RejectAll* explicitly rejects a kind.
+// If any kind is unrestricted, the worker sends no filters to the service and
+// abandons work items that don't match after a short delay, so other workers on
+// the task hub can take them.
 func WithWorkItemFilters(filters *WorkItemFilters) TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		options.workItemFiltersConfigured = true
@@ -501,6 +504,13 @@ func WithWorkItemFilters(filters *WorkItemFilters) TaskHubGrpcWorkerOption {
 
 // WithAutoWorkItemFilters derives task-name and task-version filters from the registry.
 // Explicit [WithWorkItemFilters] configuration takes precedence.
+//
+// If the registry has a wildcard ("*") orchestrator, activity or entity, the
+// worker uses no work-item filters at all. It receives every work item and
+// handles it exactly like a worker without filters, including the configured
+// version policy. Mixed-version deployments that rely on filters to route
+// versions to the right worker shouldn't combine a wildcard handler with
+// automatic filters; use [WithWorkItemFilters] instead.
 func WithAutoWorkItemFilters() TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		options.autoWorkItemFilters = true
@@ -824,6 +834,8 @@ func newTaskHubGrpcWorker(
 		if err := validateAutoFilters(snapshot, options.versioning); err != nil {
 			return nil, err
 		}
+	}
+	if options.autoWorkItemFilters && !options.workItemFiltersConfigured && !hasWildcardRegistration(snapshot) {
 		options.workItemFilters = workItemFiltersFromRegistry(
 			snapshot,
 			options.versioning,
@@ -865,6 +877,16 @@ func (options taskHubGrpcWorkerOptions) executorOptions() []task.TaskExecutorOpt
 		)
 	}
 	return executorOptions
+}
+
+// hasWildcardRegistration reports whether any kind has a "*" handler. Such a
+// worker accepts every name of that kind, which DTS filters can't express for
+// one kind alone (issue #219), so automatic filters are turned off.
+func hasWildcardRegistration(snapshot task.TaskRegistrySnapshot) bool {
+	isWildcard := func(registration task.TaskRegistration) bool { return registration.Name == "*" }
+	return slices.ContainsFunc(snapshot.Orchestrators, isWildcard) ||
+		slices.ContainsFunc(snapshot.Activities, isWildcard) ||
+		slices.Contains(snapshot.Entities, "*")
 }
 
 func workItemFiltersFromRegistry(
@@ -1463,8 +1485,16 @@ func rejectDuplicateFilterNames(kind string, filters []WorkItemFilter) error {
 	return nil
 }
 
+// workItemFiltersToProto returns nil when any kind is unrestricted. DTS
+// delivers nothing of a kind whose list is empty while another kind's list
+// isn't, and the protocol can't express "unrestricted" for one kind, so such
+// a worker sends no filters and relies on the local check in
+// matchesWorkItemFilters and matchesEntityWorkItemFilters.
 func workItemFiltersToProto(filters *WorkItemFilters) *protos.WorkItemFilters {
-	if filters == nil {
+	if filters == nil ||
+		(!filters.RejectAllOrchestrations && len(filters.Orchestrations) == 0) ||
+		(!filters.RejectAllActivities && len(filters.Activities) == 0) ||
+		(!filters.RejectAllEntities && len(filters.Entities) == 0) {
 		return nil
 	}
 	result := &protos.WorkItemFilters{
