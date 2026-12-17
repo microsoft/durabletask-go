@@ -288,7 +288,7 @@ func (w *TaskHubGrpcWorker) dispatch(
 // for its version or registration before the worker reads its payloads, so that
 // a payload this worker can't read doesn't fail work meant for another worker.
 type workItemPrechecker interface {
-	PrecheckOrchestrator(pastEvents, newEvents []*protos.HistoryEvent) error
+	PrecheckOrchestrator(pastEvents, newEvents []*protos.HistoryEvent, entityParameters *protos.OrchestratorEntityParameters) error
 	PrecheckActivity(name, version string) error
 }
 
@@ -338,7 +338,7 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 		}
 	}
 	if prechecker, ok := w.executor.(workItemPrechecker); ok {
-		if err := prechecker.PrecheckOrchestrator(pastEvents, request.NewEvents); err != nil {
+		if err := prechecker.PrecheckOrchestrator(pastEvents, request.NewEvents, request.EntityParameters); err != nil {
 			w.logger.Warnf("%s: orchestration work item rejected; abandoning it: %v", request.InstanceId, err)
 			_ = w.wait(ctx, rejectionDelay(err, w.options.reconnectBaseDelay))
 			return w.abandonOrchestration(ctx, client, completionToken)

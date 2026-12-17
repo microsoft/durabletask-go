@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -456,6 +457,18 @@ func TestTaskHubGrpcWorkerRejectsBeforeReadingPayloads(t *testing.T) {
 				return &protos.OrchestratorRequest{InstanceId: "i", RequiresHistoryStreaming: true, NewEvents: []*protos.HistoryEvent{started("", externalizedPayload(t, `"x"`))}}
 			},
 			delay: time.Millisecond,
+		},
+		{
+			// The executor rejects a positive reorder window, which it doesn't support.
+			name: "unsupported entity parameters",
+			orchestrator: func(t *testing.T) *protos.OrchestratorRequest {
+				return &protos.OrchestratorRequest{
+					InstanceId:       "i",
+					NewEvents:        []*protos.HistoryEvent{started("", externalizedPayload(t, `"large input"`))},
+					EntityParameters: &protos.OrchestratorEntityParameters{EntityMessageReorderWindow: durationpb.New(time.Second)},
+				}
+			},
+			delay: time.Second,
 		},
 		{
 			name:    "reject all orchestrations",

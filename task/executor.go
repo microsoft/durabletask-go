@@ -249,7 +249,13 @@ func (te *taskExecutor) ExecuteActivity(ctx context.Context, id api.InstanceID, 
 // only the orchestration's name and version, so the worker runs them before it
 // reads large payloads: a work item meant for another worker version is
 // rejected rather than failed for a payload this worker can't read.
-func (te *taskExecutor) PrecheckOrchestrator(oldEvents, newEvents []*protos.HistoryEvent) error {
+func (te *taskExecutor) PrecheckOrchestrator(
+	oldEvents, newEvents []*protos.HistoryEvent,
+	entityParameters *protos.OrchestratorEntityParameters,
+) error {
+	if _, err := validateEntityParameters(entityParameters); err != nil {
+		return err
+	}
 	if isRewindRequest(oldEvents, newEvents) {
 		return nil
 	}

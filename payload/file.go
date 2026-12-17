@@ -22,16 +22,7 @@ import (
 type FileStore struct {
 	root     string
 	maxBytes int64
-	// rootInfo identifies the root directory when the store was created. A
-	// missing payload file is permanent only while the root is still that
-	// directory and holds the store marker; see payloadFileGone.
-	rootInfo os.FileInfo
 }
-
-// fileStoreMarker marks a directory as a payload store root. An empty mount
-// point left by an unmounted share doesn't contain it.
-const fileStoreMarker = ".durabletask-payload-store"
-
 
 // NewFileStore creates a filesystem-backed store with an optional payload limit.
 func NewFileStore(root string, maxBytes ...int64) (*FileStore, error) {
@@ -49,16 +40,7 @@ func NewFileStore(root string, maxBytes ...int64) (*FileStore, error) {
 	if len(maxBytes) > 0 && maxBytes[0] > 0 {
 		limit = maxBytes[0]
 	}
-	rootInfo, err := os.Stat(absoluteRoot)
-	if err != nil {
-		return nil, fmt.Errorf("failed to inspect payload store root: %w", err)
-	}
-	// The marker is best effort: without it, a missing payload file is reported
-	// as a retriable error instead of a permanent one.
-	if marker, err := os.OpenFile(filepath.Join(absoluteRoot, fileStoreMarker), os.O_CREATE|os.O_RDONLY, 0o600); err == nil {
-		_ = marker.Close()
-	}
-	return &FileStore{root: absoluteRoot, maxBytes: limit, rootInfo: rootInfo}, nil
+	return &FileStore{root: absoluteRoot, maxBytes: limit}, nil
 }
 
 // Store writes one payload beneath the configured root.
@@ -74,15 +56,10 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 	location := "file://sha256/" + hash
 	path := filepath.Join(s.root, hash+".payload")
 	if _, err := os.Stat(path); err == nil {
-		_, verifyErr := s.Resolve(ctx, location)
-		if verifyErr == nil {
-			return s.syncPublished(location)
+		if _, err := s.Resolve(ctx, location); err != nil {
+			return "", fmt.Errorf("failed to verify existing payload file: %w", err)
 		}
-		// A crash can leave a truncated file under the hash name. It can never
-		// verify, so replace it with the payload being stored.
-		if !isCorruptPayloadFile(verifyErr) {
-			return "", fmt.Errorf("failed to verify existing payload file: %w", verifyErr)
-		}
+		return location, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("failed to inspect payload file: %w", err)
 	}
@@ -101,12 +78,6 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 		_ = temp.Close()
 		return "", fmt.Errorf("failed to write payload file: %w", err)
 	}
-	// Flush the contents before the rename publishes them, so a crash can't
-	// leave a short file under the hash name.
-	if err := temp.Sync(); err != nil {
-		_ = temp.Close()
-		return "", fmt.Errorf("failed to sync payload file: %w", err)
-	}
 	if err := temp.Close(); err != nil {
 		return "", fmt.Errorf("failed to close payload file: %w", err)
 	}
@@ -116,26 +87,11 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 	if err := os.Rename(tempPath, path); err != nil {
 		if _, statErr := os.Stat(path); statErr == nil {
 			if _, verifyErr := s.Resolve(ctx, location); verifyErr != nil {
-				// The rename may have failed while repairing a corrupt file, for
-				// example because a reader holds it open on Windows. Report the
-				// rename failure, which is retriable, not the corruption.
-				return "", fmt.Errorf("failed to publish payload file: %w (existing file: %v)", err, verifyErr) //nolint:errorlint // Wrapping the corruption would make the repair permanent.
+				return "", fmt.Errorf("failed to verify existing payload file: %w", verifyErr)
 			}
-			return s.syncPublished(location)
+			return location, nil
 		}
 		return "", fmt.Errorf("failed to publish payload file: %w", err)
-	}
-	return s.syncPublished(location)
-}
-
-// syncPublished makes the payload file's directory entry durable before Store
-// returns its reference. It also runs when Store reuses an existing file,
-// because an earlier Store may have crashed before the entry was synced.
-// Windows doesn't support syncing a directory, so there the rename's
-// durability depends on the filesystem.
-func (s *FileStore) syncPublished(location string) (string, error) {
-	if err := syncDirectory(s.root); err != nil {
-		return "", fmt.Errorf("failed to sync payload directory: %w", err)
 	}
 	return location, nil
 }
@@ -151,11 +107,6 @@ func (s *FileStore) Resolve(ctx context.Context, location string) ([]byte, error
 	}
 	file, err := os.Open(filepath.Join(s.root, hash+".payload"))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if s.payloadFileGone() {
-				return nil, fmt.Errorf("%w: payload file %s.payload was not found", api.ErrLargePayloadReference, hash)
-			}
-		}
 		return nil, fmt.Errorf("failed to open payload file: %w", err)
 	}
 	defer file.Close() //nolint:errcheck // read-only file cleanup
@@ -177,32 +128,15 @@ func (s *FileStore) Resolve(ctx context.Context, location string) ([]byte, error
 	return payload, nil
 }
 
-// payloadFileGone reports whether a missing payload file is gone for good. The
-// root must still be the directory the store was created with and must hold
-// the store marker. Otherwise the storage may be unavailable, for example
-// while a share is unmounted, and the file may come back.
-func (s *FileStore) payloadFileGone() bool {
-	current, err := os.Stat(s.root)
-	if err != nil || s.rootInfo == nil || !os.SameFile(s.rootInfo, current) {
-		return false
-	}
-	_, err = os.Stat(filepath.Join(s.root, fileStoreMarker))
-	return err == nil
-}
-
-func isCorruptPayloadFile(err error) bool {
-	return errors.Is(err, api.ErrLargePayloadIntegrity) || errors.Is(err, api.ErrLargePayloadTooLarge)
-}
-
 func parseFileLocation(location string) (string, error) {
 	const prefix = "file://sha256/"
 	if !strings.HasPrefix(location, prefix) {
-		return "", fmt.Errorf("%w: invalid file payload location", api.ErrLargePayloadReference)
+		return "", errors.New("invalid file payload location")
 	}
 	hash := strings.TrimPrefix(location, prefix)
 	decoded, err := hex.DecodeString(hash)
 	if err != nil || len(decoded) != sha256.Size {
-		return "", fmt.Errorf("%w: invalid file payload hash", api.ErrLargePayloadReference)
+		return "", errors.New("invalid file payload hash")
 	}
 	return hash, nil
 }
