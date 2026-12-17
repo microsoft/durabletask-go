@@ -19,6 +19,25 @@ import (
 // Every client and worker that may resolve its references must mount the same
 // durable filesystem at the same path. Container-local and other ephemeral
 // filesystems lose references on restart and are not suitable for production.
+//
+// Store syncs each payload file before publishing it under its hash name and,
+// except on Windows, syncs the root directory before returning the reference.
+// When Store reuses an existing file, it syncs that file and the directory too,
+// since an earlier writer may not have. A sync error fails Store, which then
+// returns no reference. Windows can't sync a directory, so there a crash
+// shortly after Store returns may lose the new file if the filesystem hasn't
+// persisted the rename. A later Store of the same payload replaces a file that
+// fails verification.
+//
+// The durability guarantee covers files within the root, not the root itself.
+// Provision the root durably before use: NewFileStore creates a missing root
+// but doesn't sync the new directories' parents. Store needs read access to the
+// root directory, because syncing it requires opening it. On Windows, reusing
+// an existing payload file also needs write access to that file, because
+// Windows flushes a file only through a writable handle. Earlier releases
+// reused a file with read access only, so a shared root whose payload files
+// are read-only to some writers needs updated permissions. Resolve needs only
+// read access.
 type FileStore struct {
 	root     string
 	maxBytes int64
@@ -56,10 +75,15 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 	location := "file://sha256/" + hash
 	path := filepath.Join(s.root, hash+".payload")
 	if _, err := os.Stat(path); err == nil {
-		if _, err := s.Resolve(ctx, location); err != nil {
-			return "", fmt.Errorf("failed to verify existing payload file: %w", err)
+		_, verifyErr := s.Resolve(ctx, location)
+		if verifyErr == nil {
+			return s.syncReused(path, location)
 		}
-		return location, nil
+		// A crash can leave a truncated file under the hash name. It can never
+		// verify, so replace it with the payload being stored.
+		if !isCorruptPayloadFile(verifyErr) {
+			return "", fmt.Errorf("failed to verify existing payload file: %w", verifyErr)
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("failed to inspect payload file: %w", err)
 	}
@@ -78,22 +102,78 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 		_ = temp.Close()
 		return "", fmt.Errorf("failed to write payload file: %w", err)
 	}
+	// Flush the contents before the rename publishes them, so a crash can't
+	// leave a short file under the hash name.
+	if err := syncFile(temp); err != nil {
+		_ = temp.Close()
+		return "", fmt.Errorf("failed to sync payload file: %w", err)
+	}
 	if err := temp.Close(); err != nil {
 		return "", fmt.Errorf("failed to close payload file: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tempPath, path); err != nil {
+	if err := renameFile(tempPath, path); err != nil {
 		if _, statErr := os.Stat(path); statErr == nil {
 			if _, verifyErr := s.Resolve(ctx, location); verifyErr != nil {
-				return "", fmt.Errorf("failed to verify existing payload file: %w", verifyErr)
+				if isCorruptPayloadFile(verifyErr) {
+					// The rename may have failed while repairing a corrupt file, for
+					// example because a reader holds it open on Windows. Report the
+					// rename failure, which is retriable, not the corruption.
+					return "", fmt.Errorf("failed to publish payload file: %w (existing file: %v)", err, verifyErr) //nolint:errorlint // Wrapping the corruption would hide the retriable rename failure.
+				}
+				return "", fmt.Errorf("failed to publish payload file: %w (existing file: %w)", err, verifyErr)
 			}
-			return location, nil
+			return s.syncReused(path, location)
 		}
 		return "", fmt.Errorf("failed to publish payload file: %w", err)
 	}
+	return s.syncPublished(location)
+}
+
+// syncFile, syncDirectory and renameFile are variables so tests can inject
+// failures.
+var (
+	syncFile      = (*os.File).Sync
+	syncDirectory = syncDirectoryPath
+	renameFile    = os.Rename
+)
+
+// syncReused makes an existing payload file durable before Store returns its
+// reference. An earlier Store, or an older release, may have published it
+// without syncing it.
+func (s *FileStore) syncReused(path string, location string) (string, error) {
+	file, err := os.OpenFile(path, existingFileSyncFlag, 0)
+	if err != nil {
+		return "", fmt.Errorf("failed to open payload file for sync: %w", err)
+	}
+	if err := syncFile(file); err != nil {
+		_ = file.Close()
+		return "", fmt.Errorf("failed to sync payload file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("failed to close payload file: %w", err)
+	}
+	return s.syncPublished(location)
+}
+
+// syncPublished makes the payload file's directory entry durable before Store
+// returns its reference. It also runs when Store reuses an existing file,
+// because an earlier Store may have crashed before the entry was synced.
+// Windows doesn't support syncing a directory, so there the rename's
+// durability depends on the filesystem.
+func (s *FileStore) syncPublished(location string) (string, error) {
+	if err := syncDirectory(s.root); err != nil {
+		return "", fmt.Errorf("failed to sync payload directory: %w", err)
+	}
 	return location, nil
+}
+
+// isCorruptPayloadFile reports whether an existing payload file can never
+// verify, so Store should replace it.
+func isCorruptPayloadFile(err error) bool {
+	return errors.Is(err, api.ErrLargePayloadIntegrity) || errors.Is(err, api.ErrLargePayloadTooLarge)
 }
 
 // Resolve reads a payload location created by this store.
