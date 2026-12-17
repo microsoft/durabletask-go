@@ -524,7 +524,7 @@ func TestWorkerCompletionConnectionsCancelSaturatedShutdown(t *testing.T) {
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelWait()
 	require.NoError(t, worker.Wait(waitCtx))
-	require.Empty(t, run.activitySlots, "canceled RPCs must release execution slots")
+	require.Empty(t, run.activities.slots, "canceled RPCs must release execution slots")
 	for _, closer := range harness.connections() {
 		require.EqualValues(t, 1, closer.closes.Load())
 	}

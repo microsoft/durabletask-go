@@ -36,7 +36,7 @@ func BenchmarkHealthyActivityDispatch(b *testing.B) {
 				return result, nil
 			}}
 			run := newRunLoopTestRun()
-			run.activitySlots = make(chan struct{}, 32)
+			run.activities = newWorkItemQueue(32)
 			defer run.cancelProcessing()
 			defer run.cancelIntake()
 			connection, err := w.connect(run.intakeCtx)

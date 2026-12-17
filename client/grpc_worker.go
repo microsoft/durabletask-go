@@ -573,12 +573,13 @@ type grpcWorkerRun struct {
 	cancelProcessing context.CancelFunc
 	done             chan struct{}
 
-	orchestrationSlots chan struct{}
-	activitySlots      chan struct{}
-	entitySlots        chan struct{}
-	pending            sync.WaitGroup
-	retired            sync.WaitGroup
-	err                error
+	orchestrations *workItemQueue
+	activities     *workItemQueue
+	entities       *workItemQueue
+	pending        sync.WaitGroup
+	retired        sync.WaitGroup
+	dispatchers    sync.WaitGroup
+	err            error
 }
 
 type grpcWorkerConnection struct {
@@ -592,6 +593,8 @@ type grpcWorkerConnection struct {
 	pendingWorkItems   int
 	intakeClosed       bool
 	silenceExpired     bool
+	retired            chan struct{} // created lazily; closed before the stream is canceled
+	retiredClosed      bool
 	recoveryRequested  chan struct{}
 	recoveryDrained    chan struct{}
 	recoveryDeadline   time.Time // published by closing recoveryRequested
@@ -637,7 +640,44 @@ func (c *grpcWorkerConnection) expireSilence(intakeCtx context.Context) {
 	// Claim cancellation before touching the transport. A late settlement
 	// failure cannot drain a stream whose leases are already being released.
 	c.silenceExpired = true
+	c.releaseLeasesLocked()
+}
+
+// releaseLeases cancels the stream, which releases its server-side leases. It
+// first marks the connection retired, so queued work items that have not
+// started yet are dropped rather than run without a lease. Recv can report the
+// cancellation much later than the leases are actually released.
+func (c *grpcWorkerConnection) releaseLeases() {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	c.releaseLeasesLocked()
+}
+
+func (c *grpcWorkerConnection) releaseLeasesLocked() {
+	if c.retired == nil {
+		c.retired = make(chan struct{})
+	}
+	if !c.retiredClosed {
+		c.retiredClosed = true
+		close(c.retired)
+	}
 	c.cancelStream()
+}
+
+// retiredSignal is closed once the stream's leases are being released.
+func (c *grpcWorkerConnection) retiredSignal() <-chan struct{} {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if c.retired == nil {
+		c.retired = make(chan struct{})
+	}
+	return c.retired
+}
+
+func (c *grpcWorkerConnection) isRetired() bool {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	return c.retiredClosed
 }
 
 func (c *grpcWorkerConnection) recovering() bool {
@@ -695,7 +735,7 @@ func (c *grpcWorkerConnection) stopIntake() {
 	defer c.pendingMu.Unlock()
 	c.waitForWorkItemsLocked()
 	c.intakeClosed = true
-	c.cancelStream()
+	c.releaseLeasesLocked()
 }
 
 // NewTaskHubGrpcWorker borrows intake and requires separate caller-owned
@@ -1160,12 +1200,9 @@ func (w *TaskHubGrpcWorker) begin(ctx context.Context) (*grpcWorkerRun, *grpcWor
 		processingCtx:    processingCtx,
 		cancelProcessing: cancelProcessing,
 		done:             make(chan struct{}),
-		orchestrationSlots: make(
-			chan struct{},
-			w.options.maxConcurrentOrchestrations,
-		),
-		activitySlots: make(chan struct{}, w.options.maxConcurrentActivities),
-		entitySlots:   make(chan struct{}, w.options.maxConcurrentEntities),
+		orchestrations:   newWorkItemQueue(w.options.maxConcurrentOrchestrations),
+		activities:       newWorkItemQueue(w.options.maxConcurrentActivities),
+		entities:         newWorkItemQueue(w.options.maxConcurrentEntities),
 	}
 	w.run = run
 	w.lastErr = nil
@@ -1191,9 +1228,11 @@ func (w *TaskHubGrpcWorker) begin(ctx context.Context) (*grpcWorkerRun, *grpcWor
 func (w *TaskHubGrpcWorker) execute(run *grpcWorkerRun, connection *grpcWorkerConnection) {
 	defer func() {
 		run.cancelIntake()
+		run.closeWorkItemQueues()
 		run.pending.Wait()
 		run.cancelProcessing()
 		run.retired.Wait()
+		run.dispatchers.Wait()
 		if err := w.executor.Shutdown(context.Background()); err != nil && run.err == nil {
 			run.err = fmt.Errorf("failed to shut down worker executor: %w", err)
 		}
@@ -1509,7 +1548,7 @@ func workItemFiltersToProto(filters *WorkItemFilters) *protos.WorkItemFilters {
 }
 
 func (w *TaskHubGrpcWorker) retireConnection(run *grpcWorkerRun, connection *grpcWorkerConnection) <-chan struct{} {
-	connection.cancelStream()
+	connection.releaseLeases()
 	done := make(chan struct{})
 	run.retired.Add(1)
 	go func() {

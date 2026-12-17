@@ -241,9 +241,9 @@ func (c *replaySchedulerClient) GetWorkItems(
 
 func newRunLoopTestRun() *grpcWorkerRun {
 	run := &grpcWorkerRun{
-		orchestrationSlots: make(chan struct{}, 1),
-		activitySlots:      make(chan struct{}, 1),
-		entitySlots:        make(chan struct{}, 1),
+		orchestrations: newWorkItemQueue(1),
+		activities:     newWorkItemQueue(1),
+		entities:       newWorkItemQueue(1),
 	}
 	run.intakeCtx, run.cancelIntake = context.WithCancel(context.Background())
 	run.processingCtx, run.cancelProcessing = context.WithCancel(context.Background())
