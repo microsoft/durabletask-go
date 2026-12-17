@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/microsoft/durabletask-go/api"
@@ -245,13 +244,22 @@ func (w *TaskHubGrpcWorker) dispatchEntity(
 // other kinds. One dispatcher goroutine per kind drains the FIFO in order.
 type workItemQueue struct {
 	slots chan struct{}
-	// entries and the item the dispatcher holds let up to cap(slots) work
-	// items wait for a slot. The receive loop blocks only when both are full.
-	entries chan queuedWorkItem
-	// waiting counts queued work items that have not started or been released.
+	limit int
+
+	mu sync.Mutex
+	// items holds the work items waiting for a slot, oldest first. Its storage
+	// follows the items actually queued, not the concurrency limit.
+	items []queuedWorkItem
+	// waiting counts the queued items plus the one the dispatcher holds. Up to
+	// limit may wait; the receive loop blocks while waiting is at the limit.
 	// Only the receive loop increments it, so a zero means the dispatcher holds
 	// nothing that a new delivery could overtake.
-	waiting         atomic.Int64
+	waiting int
+	closed  bool
+	// itemAdded wakes the dispatcher and itemTaken wakes the receive loop. Each
+	// has a single waiter, so one buffered signal cannot be lost.
+	itemAdded       chan struct{}
+	itemTaken       chan struct{}
 	startDispatcher sync.Once
 }
 
@@ -263,9 +271,75 @@ type queuedWorkItem struct {
 
 func newWorkItemQueue(limit int) *workItemQueue {
 	return &workItemQueue{
-		slots:   make(chan struct{}, limit),
-		entries: make(chan queuedWorkItem, limit-1),
+		slots:     make(chan struct{}, limit),
+		limit:     limit,
+		itemAdded: make(chan struct{}, 1),
+		itemTaken: make(chan struct{}, 1),
 	}
+}
+
+func notify(signal chan struct{}) {
+	select {
+	case signal <- struct{}{}:
+	default:
+	}
+}
+
+func (q *workItemQueue) idle() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.waiting == 0
+}
+
+func (q *workItemQueue) tryEnqueue(entry queuedWorkItem) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.waiting >= q.limit {
+		return false
+	}
+	q.waiting++
+	q.items = append(q.items, entry)
+	notify(q.itemAdded)
+	return true
+}
+
+// next returns the oldest queued work item, waiting for one if necessary. It
+// reports false once the queue is closed and empty.
+func (q *workItemQueue) next() (queuedWorkItem, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			entry := q.items[0]
+			q.items[0] = queuedWorkItem{}
+			q.items = q.items[1:]
+			if len(q.items) == 0 {
+				q.items = nil
+			}
+			q.mu.Unlock()
+			return entry, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return queuedWorkItem{}, false
+		}
+		<-q.itemAdded
+	}
+}
+
+// taken records that the dispatcher has started or released the item it held.
+func (q *workItemQueue) taken() {
+	q.mu.Lock()
+	q.waiting--
+	q.mu.Unlock()
+	notify(q.itemTaken)
+}
+
+func (q *workItemQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	notify(q.itemAdded)
 }
 
 // dispatch runs process in the background under the processing context, so a
@@ -281,7 +355,7 @@ func (w *TaskHubGrpcWorker) dispatch(
 	abandon func(context.Context),
 	process func(context.Context) workItemSettlement,
 ) error {
-	if queue.waiting.Load() == 0 {
+	if queue.idle() {
 		select {
 		case queue.slots <- struct{}{}:
 			return w.startWorkItem(run, connection, queue.slots, abandon, process)
@@ -296,28 +370,22 @@ func (w *TaskHubGrpcWorker) dispatch(
 			w.runDispatcher(run, queue)
 		}()
 	})
-	queue.waiting.Add(1)
 	entry := queuedWorkItem{connection: connection, abandon: abandon, process: process}
-	select {
-	case queue.entries <- entry:
-		return nil
-	default:
+	// When the backend delivers more of this kind than the worker can hold,
+	// block intake until the dispatcher takes an item or intake stops.
+	for !queue.tryEnqueue(entry) {
+		select {
+		case <-queue.itemTaken:
+		case <-connection.recoveryRequested:
+			connection.finishWorkItem(run)
+			return errSettlementRecovery
+		case <-run.intakeCtx.Done():
+			defer connection.finishWorkItem(run)
+			abandon(run.processingCtx)
+			return run.intakeCtx.Err()
+		}
 	}
-	// The backend delivered more of this kind than the worker can hold. Only
-	// register a waiter on the stop channels if the enqueue blocks.
-	select {
-	case queue.entries <- entry:
-		return nil
-	case <-connection.recoveryRequested:
-		queue.waiting.Add(-1)
-		connection.finishWorkItem(run)
-		return errSettlementRecovery
-	case <-run.intakeCtx.Done():
-		queue.waiting.Add(-1)
-		defer connection.finishWorkItem(run)
-		abandon(run.processingCtx)
-		return run.intakeCtx.Err()
-	}
+	return nil
 }
 
 // startWorkItem runs a work item that the receive loop admitted to a free slot.
@@ -363,9 +431,13 @@ func runWorkItem(
 // once the receive loop has stopped for good and closed the queue, after
 // handling every entry still in it.
 func (w *TaskHubGrpcWorker) runDispatcher(run *grpcWorkerRun, queue *workItemQueue) {
-	for entry := range queue.entries {
+	for {
+		entry, ok := queue.next()
+		if !ok {
+			return
+		}
 		w.admitQueuedWorkItem(run, queue.slots, entry)
-		queue.waiting.Add(-1)
+		queue.taken()
 	}
 }
 
@@ -374,7 +446,7 @@ func (w *TaskHubGrpcWorker) runDispatcher(run *grpcWorkerRun, queue *workItemQue
 func (run *grpcWorkerRun) closeWorkItemQueues() {
 	for _, queue := range []*workItemQueue{run.orchestrations, run.activities, run.entities} {
 		if queue != nil {
-			close(queue.entries)
+			queue.close()
 		}
 	}
 }

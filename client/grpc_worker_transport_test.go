@@ -681,6 +681,29 @@ func TestWorkerLimitOptionValidation(t *testing.T) {
 	require.Equal(t, 64*1024, options.maxOrchestratorCompletionBytes)
 }
 
+func TestWorkerStartAtMaximumConcurrencyDoesNotPreallocateQueues(t *testing.T) {
+	errFactory := errors.New("factory failed")
+	worker, err := newTaskHubGrpcWorker(
+		func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+			return nil, nil, errFactory
+		},
+		task.NewTaskRegistry(),
+		api.DefaultLogger(),
+		WithMaxConcurrentOrchestrationWorkItems(math.MaxInt32),
+		WithMaxConcurrentActivityWorkItems(math.MaxInt32),
+		WithMaxConcurrentEntityWorkItems(math.MaxInt32),
+	)
+	require.NoError(t, err)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = worker.Start(context.Background())
+	runtime.ReadMemStats(&after)
+	require.ErrorIs(t, err, errFactory)
+	// Queue storage must follow the queued work items, not the limit.
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+}
+
 func TestWorkerOptionValidationRejectsInvalidConfiguration(t *testing.T) {
 	for _, testCase := range []struct {
 		name   string

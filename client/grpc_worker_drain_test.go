@@ -389,7 +389,7 @@ func TestWorkerCanceledDispatchWaitsForAbandonment(t *testing.T) {
 				connection := &grpcWorkerConnection{}
 				require.True(t, connection.registerWorkItem(run))
 				queue := newWorkItemQueue(1)
-				defer close(queue.entries)
+				defer queue.close()
 				slots := queue.slots
 				if phase == "waiting for slot" {
 					slots <- struct{}{}
