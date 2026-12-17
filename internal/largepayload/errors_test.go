@@ -24,6 +24,10 @@ func TestFailureDetailsAreCompact(t *testing.T) {
 	require.True(t, utf8.ValidString(details.ErrorMessage))
 	require.Nil(t, details.InnerFailure)
 
+	short := FailureDetails(fmt.Errorf("%w: bad \xff name", api.ErrLargePayloadReference))
+	require.True(t, utf8.ValidString(short.ErrorMessage))
+	require.Contains(t, short.ErrorMessage, "bad  name")
+
 	// Cancellation wins over a permanent cause.
 	require.False(t, IsPermanent(fmt.Errorf("%w: %w", api.ErrLargePayloadReference, context.Canceled)))
 }

@@ -356,7 +356,12 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 				CompletionToken:           completionToken,
 				OrchestrationTraceContext: request.OrchestrationTraceContext,
 			}
-			return w.completeOrchestratorResponse(ctx, client, w.failOrchestrationForPayload(response, err, pastEvents, request.NewEvents))
+			unlockHistory := [][]*protos.HistoryEvent{pastEvents, request.NewEvents}
+			if isRewindRequest(pastEvents, request.NewEvents) {
+				// A rejected rewind must complete with exactly one failure action.
+				unlockHistory = nil
+			}
+			return w.completeOrchestratorResponse(ctx, client, w.failOrchestrationForPayload(response, err, unlockHistory...))
 		}
 		w.logger.Errorf("%s: failed to hydrate orchestration work item payloads; abandoning it: %v", request.InstanceId, err)
 		_ = w.wait(ctx, w.options.transientRetryMaxDelay)
@@ -668,6 +673,16 @@ func entityUnlocksForFailure(
 }
 
 // isRewindResponse reports whether response answers a rewind request.
+// isRewindRequest matches the executor's test for a request to rewind a
+// completed orchestration.
+func isRewindRequest(pastEvents, newEvents []*protos.HistoryEvent) bool {
+	return slices.ContainsFunc(newEvents, func(event *protos.HistoryEvent) bool {
+		return event.GetExecutionRewound() != nil
+	}) && slices.ContainsFunc(pastEvents, func(event *protos.HistoryEvent) bool {
+		return event.GetExecutionCompleted() != nil
+	})
+}
+
 func isRewindResponse(response *protos.OrchestratorResponse) bool {
 	return slices.ContainsFunc(response.GetActions(), func(action *protos.OrchestratorAction) bool {
 		return action.GetRewindOrchestration() != nil

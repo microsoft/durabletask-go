@@ -528,3 +528,39 @@ func TestTaskHubGrpcWorkerRejectsBeforeReadingPayloads(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskHubGrpcWorkerRewindHydrationFailureSendsOneAction(t *testing.T) {
+	client := new(fakeSchedulerClient)
+	worker := newFakeWorker(t, client, WithWorkerLargePayloads(&api.LargePayloadOptions{
+		Store:           payload.NewMemoryStore(),
+		Resolver:        &failingPayloadBackend{resolveErr: fmt.Errorf("%w: blob was not found", api.ErrLargePayloadReference)},
+		ThresholdBytes:  16,
+		MaxPayloadBytes: 1024,
+	}))
+	// The failed execution still held a lock, but a rejected rewind must
+	// complete with only its failure.
+	outcome := worker.processOrchestration(context.Background(), client, "token", &protos.OrchestratorRequest{
+		InstanceId: "instance",
+		PastEvents: []*protos.HistoryEvent{
+			{EventId: -1, EventType: &protos.HistoryEvent_ExecutionStarted{ExecutionStarted: &protos.ExecutionStartedEvent{
+				Name: "orchestration", Input: externalizedPayload(t, `"large input"`),
+			}}},
+			{EventId: 0, EventType: &protos.HistoryEvent_EntityLockRequested{
+				EntityLockRequested: &protos.EntityLockRequestedEvent{CriticalSectionId: "section", LockSet: []string{"@counter@key"}},
+			}},
+			{EventId: -1, EventType: &protos.HistoryEvent_ExecutionCompleted{ExecutionCompleted: &protos.ExecutionCompletedEvent{
+				OrchestrationStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
+			}}},
+		},
+		NewEvents: []*protos.HistoryEvent{
+			{EventId: -1, EventType: &protos.HistoryEvent_OrchestratorStarted{OrchestratorStarted: &protos.OrchestratorStartedEvent{}}},
+			{EventId: -1, EventType: &protos.HistoryEvent_ExecutionRewound{ExecutionRewound: &protos.ExecutionRewoundEvent{}}},
+		},
+	})
+
+	require.Equal(t, workItemCompleted, outcome)
+	require.Len(t, client.orchestrationCompletions, 1)
+	actions := client.orchestrationCompletions[0].Actions
+	require.Len(t, actions, 1)
+	requirePermanentPayloadFailure(t, actions[0].GetCompleteOrchestration().GetFailureDetails(), "blob was not found")
+}

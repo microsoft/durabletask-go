@@ -39,8 +39,10 @@ const maxFailureMessageBytes = 1024
 func FailureDetails(err error) *protos.TaskFailureDetails {
 	message := err.Error()
 	if len(message) > maxFailureMessageBytes {
-		message = strings.ToValidUTF8(message[:maxFailureMessageBytes], "")
+		message = message[:maxFailureMessageBytes]
 	}
+	// Protobuf strings must be valid UTF-8, or the completion can't be sent.
+	message = strings.ToValidUTF8(message, "")
 	return &protos.TaskFailureDetails{
 		ErrorType:      string(payloaderr.ErrorTypePermanentFailure),
 		ErrorMessage:   message,
