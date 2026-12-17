@@ -252,8 +252,10 @@ func WithMaxStreamedHistoryBytes(n int64) TaskHubGrpcWorkerOption {
 }
 
 // WithMaxOrchestratorCompletionBytes lowers the post-externalization response
-// bound used before completing an orchestration work item. Multiple options are
-// monotonic: a later option cannot raise an earlier transport-derived cap.
+// bound used before completing an orchestration, activity, or entity work item.
+// A completion over the bound fails its work item non-retriably instead of
+// being sent. Multiple options are monotonic: a later option cannot raise an
+// earlier transport-derived cap.
 func WithMaxOrchestratorCompletionBytes(n int) TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		if n < minOrchestratorCompletionBytes || n > DefaultMaxOrchestratorCompletionBytes {

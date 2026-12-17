@@ -20,7 +20,9 @@ import (
 	"github.com/microsoft/durabletask-go/task"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -282,6 +284,22 @@ func (w *TaskHubGrpcWorker) dispatch(
 	return nil
 }
 
+// workItemPrechecker is implemented by executors that can reject a work item
+// for its version or registration before the worker reads its payloads, so that
+// a payload this worker can't read doesn't fail work meant for another worker.
+type workItemPrechecker interface {
+	PrecheckOrchestrator(pastEvents, newEvents []*protos.HistoryEvent, entityParameters *protos.OrchestratorEntityParameters) error
+	PrecheckActivity(name, version string) error
+}
+
+func rejectionDelay(err error, fallback time.Duration) time.Duration {
+	var delayed workItemAbandonDelayError
+	if errors.As(err, &delayed) {
+		return delayed.WorkItemAbandonDelay()
+	}
+	return fallback
+}
+
 func (w *TaskHubGrpcWorker) processOrchestration(
 	ctx context.Context,
 	client protos.TaskHubSidecarServiceClient,
@@ -289,6 +307,17 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	request *protos.OrchestratorRequest,
 ) workItemSettlement {
 	pastEvents := request.PastEvents
+	// Reject what this worker can't run before reading history or payloads.
+	// New events take precedence in orchestrationWorkItemIdentity, so an
+	// identity found there is final.
+	if filters := w.options.workItemFilters; filters != nil {
+		name, version, ok := orchestrationWorkItemIdentity(nil, request.NewEvents)
+		if filters.RejectAllOrchestrations || ok && !matchesWorkItemFilters(filters, true, name, version) {
+			w.logger.Warnf("%s: orchestration work item does not match configured filters; abandoning it", request.InstanceId)
+			_ = w.wait(ctx, w.options.reconnectBaseDelay)
+			return w.abandonOrchestration(ctx, client, completionToken)
+		}
+	}
 	if request.RequiresHistoryStreaming {
 		history, err := w.streamHistory(ctx, client, request)
 		if err != nil {
@@ -300,14 +329,6 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 		}
 		pastEvents = history
 	}
-	payloadRequest := &protos.OrchestratorRequest{
-		PastEvents: pastEvents,
-		NewEvents:  request.NewEvents,
-	}
-	if err := largepayload.TransformOrchestratorRequest(ctx, w.options.largePayloads, payloadRequest); err != nil {
-		w.logger.Errorf("%s: failed to hydrate orchestration work item payloads: %v", request.InstanceId, err)
-		return w.abandonOrchestration(ctx, client, completionToken)
-	}
 	if w.options.workItemFilters != nil {
 		name, version, ok := orchestrationWorkItemIdentity(pastEvents, request.NewEvents)
 		if ok && !matchesWorkItemFilters(w.options.workItemFilters, true, name, version) {
@@ -315,6 +336,36 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 			_ = w.wait(ctx, w.options.reconnectBaseDelay)
 			return w.abandonOrchestration(ctx, client, completionToken)
 		}
+	}
+	if prechecker, ok := w.executor.(workItemPrechecker); ok {
+		if err := prechecker.PrecheckOrchestrator(pastEvents, request.NewEvents, request.EntityParameters); err != nil {
+			w.logger.Warnf("%s: orchestration work item rejected; abandoning it: %v", request.InstanceId, err)
+			_ = w.wait(ctx, rejectionDelay(err, w.options.reconnectBaseDelay))
+			return w.abandonOrchestration(ctx, client, completionToken)
+		}
+	}
+	payloadRequest := &protos.OrchestratorRequest{
+		PastEvents: pastEvents,
+		NewEvents:  request.NewEvents,
+	}
+	if err := largepayload.TransformOrchestratorRequest(ctx, w.options.largePayloads, payloadRequest); err != nil {
+		if largepayload.IsPermanent(err) {
+			w.logger.Errorf("%s: orchestration work item payloads can never be read; failing the orchestration: %v", request.InstanceId, err)
+			response := &protos.OrchestratorResponse{
+				InstanceId:                request.InstanceId,
+				CompletionToken:           completionToken,
+				OrchestrationTraceContext: request.OrchestrationTraceContext,
+			}
+			unlockHistory := [][]*protos.HistoryEvent{pastEvents, request.NewEvents}
+			if isRewindRequest(pastEvents, request.NewEvents) {
+				// A rejected rewind must complete with exactly one failure action.
+				unlockHistory = nil
+			}
+			return w.completeOrchestratorResponse(ctx, client, w.failOrchestrationForPayload(response, err, unlockHistory...))
+		}
+		w.logger.Errorf("%s: failed to hydrate orchestration work item payloads; abandoning it: %v", request.InstanceId, err)
+		_ = w.wait(ctx, w.options.transientRetryMaxDelay)
+		return w.abandonOrchestration(ctx, client, completionToken)
 	}
 
 	executeCtx := ctx
@@ -392,27 +443,87 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 	if orchestrationTrace.Enabled() {
 		orchestrationTrace.PrepareResponse(response)
 	}
+	unlockHistory := [][]*protos.HistoryEvent{pastEvents, request.NewEvents}
+	if isRewindResponse(response) {
+		// A rejected rewind must complete with exactly one failure action.
+		unlockHistory = nil
+	}
 	if err := largepayload.TransformOrchestratorResponse(ctx, w.options.largePayloads, response); err != nil {
-		w.logger.Errorf("%s: failed to externalize orchestration response payloads: %v", request.InstanceId, err)
-		return w.abandonOrchestration(ctx, client, completionToken)
+		if !largepayload.IsPermanent(err) {
+			w.logger.Errorf("%s: failed to externalize orchestration response payloads; abandoning it: %v", request.InstanceId, err)
+			_ = w.wait(ctx, w.options.transientRetryMaxDelay)
+			return w.abandonOrchestration(ctx, client, completionToken)
+		}
+		w.logger.Errorf("%s: orchestration response payloads can never be stored; failing the orchestration: %v", request.InstanceId, err)
+		response = w.failOrchestrationForPayload(response, err, unlockHistory...)
 	}
 
-	response = failOversizedOrchestratorResponse(response, w.options.maxOrchestratorCompletionBytes)
-	err = w.executeRPCWithRetry(ctx, "complete orchestration task", func(callCtx context.Context) error {
+	response = w.failOversizedOrchestration(response, unlockHistory...)
+	outcome := w.completeOrchestratorResponse(ctx, client, response)
+	if outcome == workItemCompleted {
+		// Spans describe the response the backend accepted, after any worker-side
+		// rewrite such as the oversized-response failure.
+		orchestrationTrace.Emit(response)
+	}
+	return outcome
+}
+
+// failOversizedOrchestration applies failOversizedOrchestratorResponse and
+// reports any entity unlocks that didn't fit.
+func (w *TaskHubGrpcWorker) failOversizedOrchestration(
+	response *protos.OrchestratorResponse,
+	history ...[]*protos.HistoryEvent,
+) *protos.OrchestratorResponse {
+	response, droppedUnlocks := failOversizedOrchestratorResponse(response, w.options.maxOrchestratorCompletionBytes, history...)
+	w.reportDroppedUnlocks(response.GetInstanceId(), droppedUnlocks)
+	return response
+}
+
+// failOrchestrationForPayload replaces a response with a non-retriable failure
+// for a payload that can never be stored or read, as the other Durable Task SDKs
+// do. Like any worker-side failure, it releases the entity locks that history
+// shows as still held.
+func (w *TaskHubGrpcWorker) failOrchestrationForPayload(
+	response *protos.OrchestratorResponse,
+	err error,
+	history ...[]*protos.HistoryEvent,
+) *protos.OrchestratorResponse {
+	failed, droppedUnlocks := failOrchestratorResponse(
+		response,
+		largepayload.FailureDetails(err),
+		w.options.maxOrchestratorCompletionBytes,
+		history...,
+	)
+	w.reportDroppedUnlocks(response.GetInstanceId(), droppedUnlocks)
+	return failed
+}
+
+func (w *TaskHubGrpcWorker) reportDroppedUnlocks(instanceID string, dropped int) {
+	if dropped > 0 {
+		w.logger.Errorf(
+			"%s: %d entity unlocks don't fit in the orchestration failure and weren't sent; run CleanEntityStorage to release those entities",
+			instanceID, dropped,
+		)
+	}
+}
+
+func (w *TaskHubGrpcWorker) completeOrchestratorResponse(
+	ctx context.Context,
+	client protos.TaskHubSidecarServiceClient,
+	response *protos.OrchestratorResponse,
+) workItemSettlement {
+	err := w.executeRPCWithRetry(ctx, "complete orchestration task", func(callCtx context.Context) error {
 		_, callErr := client.CompleteOrchestratorTask(callCtx, response)
 		return callErr
 	})
 	if err != nil {
 		if w.assumeWorkItemGone(err) {
-			w.logger.Warnf("%s: orchestration work item was no longer available before completion", request.InstanceId)
+			w.logger.Warnf("%s: orchestration work item was no longer available before completion", response.InstanceId)
 			return workItemOwnershipLost
 		}
-		w.logger.Errorf("%s: failed to complete orchestration work item: %v", request.InstanceId, err)
-		return w.abandonOrchestration(ctx, client, completionToken)
+		w.logger.Errorf("%s: failed to complete orchestration work item: %v", response.InstanceId, err)
+		return w.abandonOrchestration(ctx, client, response.CompletionToken)
 	}
-	// Spans describe the response the backend accepted, after any worker-side
-	// rewrite such as the oversized-response failure.
-	orchestrationTrace.Emit(response)
 	return workItemCompleted
 }
 
@@ -420,16 +531,19 @@ func (w *TaskHubGrpcWorker) processOrchestration(
 // accept into a small, non-retriable orchestration failure. The Go worker does
 // not use the deprecated legacy response-chunking fields; validation against the
 // current DTS emulator confirmed that splitting is not a portable recovery path.
+// It returns the response to send and the number of entity unlocks that didn't
+// fit in it; see failOrchestratorResponse.
 func failOversizedOrchestratorResponse(
 	response *protos.OrchestratorResponse,
 	maxBytes int,
-) *protos.OrchestratorResponse {
+	history ...[]*protos.HistoryEvent,
+) (*protos.OrchestratorResponse, int) {
 	if response == nil || maxBytes <= 0 {
-		return response
+		return response, 0
 	}
 	responseSize := proto.Size(response)
 	if responseSize <= maxBytes {
-		return response
+		return response, 0
 	}
 	boundMiB := float64(maxBytes) / (1024 * 1024)
 	message := fmt.Sprintf(
@@ -445,22 +559,134 @@ func failOversizedOrchestratorResponse(
 			break
 		}
 	}
-	return &protos.OrchestratorResponse{
-		InstanceId:                response.InstanceId,
-		CompletionToken:           response.CompletionToken,
-		OrchestrationTraceContext: response.OrchestrationTraceContext,
-		Actions: []*protos.OrchestratorAction{helpers.NewCompleteOrchestrationAction(
-			-1,
-			protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
-			nil,
-			nil,
-			&protos.TaskFailureDetails{
-				ErrorType:      string(api.ErrorTypeOrchestratorResponseTooLarge),
-				ErrorMessage:   message,
-				IsNonRetriable: true,
-			},
-		)},
+	return failOrchestratorResponse(response, &protos.TaskFailureDetails{
+		ErrorType:      string(api.ErrorTypeOrchestratorResponseTooLarge),
+		ErrorMessage:   message,
+		IsNonRetriable: true,
+	}, maxBytes, history...)
+}
+
+// failOrchestratorResponse replaces a response that can't be sent with a
+// non-retriable orchestration failure carrying details. The failure releases
+// the entity locks the orchestration holds, as .NET and Python do: it keeps the
+// response's own unlock actions and adds unlocks for locks that history shows
+// as requested and not yet released. Every other action and the custom status
+// are dropped.
+//
+// When maxBytes is positive, unlocks that would push the response over it are
+// left out, so that the failure itself is never rejected and abandoned; the
+// second result is the number left out, which the caller must report.
+func failOrchestratorResponse(
+	response *protos.OrchestratorResponse,
+	details *protos.TaskFailureDetails,
+	maxBytes int,
+	history ...[]*protos.HistoryEvent,
+) (*protos.OrchestratorResponse, int) {
+	const failureActionID = -1
+	completion := helpers.NewCompleteOrchestrationAction(
+		failureActionID,
+		protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
+		nil,
+		nil,
+		details,
+	)
+	failed := &protos.OrchestratorResponse{
+		InstanceId:                response.GetInstanceId(),
+		CompletionToken:           response.GetCompletionToken(),
+		OrchestrationTraceContext: response.GetOrchestrationTraceContext(),
+		Actions:                   []*protos.OrchestratorAction{completion},
 	}
+	unlocks := entityUnlocksForFailure(response, failureActionID, history...)
+	kept := len(unlocks)
+	if maxBytes > 0 {
+		budget := maxBytes - proto.Size(failed)
+		for i, unlock := range unlocks {
+			size := proto.Size(unlock)
+			// Each repeated element costs its tag, length prefix, and body.
+			budget -= protowire.SizeTag(orchestratorResponseActionsField) + protowire.SizeBytes(size)
+			if budget < 0 {
+				kept = i
+				break
+			}
+		}
+	}
+	dropped := len(unlocks) - kept
+	unlocks = append(unlocks[:kept:kept], completion)
+	failed.Actions = unlocks
+	return failed, dropped
+}
+
+var orchestratorResponseActionsField = (&protos.OrchestratorResponse{}).ProtoReflect().
+	Descriptor().Fields().ByName("actions").Number()
+
+// entityUnlocksForFailure returns the unlock actions a replacement terminal
+// failure must send: the response's own unlocks, followed by unlocks for every
+// entity locked in history and neither released in history nor by the
+// response, in lock order. Added unlocks use actionID, as .NET does.
+//
+// A requested lock set is treated as held even before it is granted. The DTS
+// emulator releases such a partially acquired set once its pending grant
+// completes, so the unlocks are safe to send.
+func entityUnlocksForFailure(
+	response *protos.OrchestratorResponse,
+	actionID int32,
+	history ...[]*protos.HistoryEvent,
+) []*protos.OrchestratorAction {
+	// held maps each locked entity to its critical section. order records each
+	// lock in the order it was requested; entries from an earlier critical
+	// section no longer match held and are skipped.
+	type orderedLock struct{ entity, criticalSectionID string }
+	held := make(map[string]string)
+	var order []orderedLock
+	for _, events := range history {
+		for _, event := range events {
+			if requested := event.GetEntityLockRequested(); requested != nil {
+				for _, entity := range requested.GetLockSet() {
+					held[entity] = requested.GetCriticalSectionId()
+					order = append(order, orderedLock{entity, requested.GetCriticalSectionId()})
+				}
+			} else if unlocked := event.GetEntityUnlockSent(); unlocked != nil {
+				delete(held, unlocked.GetTargetInstanceId().GetValue())
+			}
+		}
+	}
+	var actions []*protos.OrchestratorAction
+	for _, action := range response.GetActions() {
+		if unlocked := action.GetSendEntityMessage().GetEntityUnlockSent(); unlocked != nil {
+			actions = append(actions, action)
+			delete(held, unlocked.GetTargetInstanceId().GetValue())
+		}
+	}
+	for _, lock := range order {
+		if criticalSectionID, ok := held[lock.entity]; !ok || criticalSectionID != lock.criticalSectionID {
+			continue
+		}
+		delete(held, lock.entity)
+		actions = append(actions, helpers.NewEntityUnlockSentAction(
+			actionID,
+			lock.criticalSectionID,
+			response.GetInstanceId(),
+			lock.entity,
+		))
+	}
+	return actions
+}
+
+// isRewindResponse reports whether response answers a rewind request.
+// isRewindRequest matches the executor's test for a request to rewind a
+// completed orchestration.
+func isRewindRequest(pastEvents, newEvents []*protos.HistoryEvent) bool {
+	return slices.ContainsFunc(newEvents, func(event *protos.HistoryEvent) bool {
+		return event.GetExecutionRewound() != nil
+	}) && slices.ContainsFunc(pastEvents, func(event *protos.HistoryEvent) bool {
+		return event.GetExecutionCompleted() != nil
+	})
+}
+
+func isRewindResponse(response *protos.OrchestratorResponse) bool {
+	return slices.ContainsFunc(response.GetActions(), func(action *protos.OrchestratorAction) bool {
+		return action.GetRewindOrchestration() != nil
+	})
 }
 
 func populateOrchestratorActionTraceContexts(
@@ -572,16 +798,6 @@ func (w *TaskHubGrpcWorker) processActivity(
 		w.logger.Error("received activity work item without an orchestration instance; abandoning it")
 		return w.abandonActivity(ctx, client, completionToken)
 	}
-	if err := largepayload.TransformActivityRequest(ctx, w.options.largePayloads, request); err != nil {
-		w.logger.Errorf(
-			"%s/%s#%d: failed to hydrate activity payload: %v",
-			request.OrchestrationInstance.InstanceId,
-			request.Name,
-			request.TaskId,
-			err,
-		)
-		return w.abandonActivity(ctx, client, completionToken)
-	}
 	if !matchesWorkItemFilters(w.options.workItemFilters, false, request.Name, request.Version.GetValue()) {
 		w.logger.Warnf(
 			"%s/%s#%d: activity work item does not match configured filters; abandoning it",
@@ -590,6 +806,45 @@ func (w *TaskHubGrpcWorker) processActivity(
 			request.TaskId,
 		)
 		_ = w.wait(ctx, w.options.reconnectBaseDelay)
+		return w.abandonActivity(ctx, client, completionToken)
+	}
+	if prechecker, ok := w.executor.(workItemPrechecker); ok {
+		if err := prechecker.PrecheckActivity(request.Name, request.Version.GetValue()); err != nil {
+			w.logger.Warnf(
+				"%s/%s#%d: activity work item rejected; abandoning it: %v",
+				request.OrchestrationInstance.InstanceId,
+				request.Name,
+				request.TaskId,
+				err,
+			)
+			_ = w.wait(ctx, rejectionDelay(err, w.options.reconnectBaseDelay))
+			return w.abandonActivity(ctx, client, completionToken)
+		}
+	}
+	if err := largepayload.TransformActivityRequest(ctx, w.options.largePayloads, request); err != nil {
+		if largepayload.IsPermanent(err) {
+			w.logger.Errorf(
+				"%s/%s#%d: activity payload can never be read; failing the activity: %v",
+				request.OrchestrationInstance.InstanceId,
+				request.Name,
+				request.TaskId,
+				err,
+			)
+			return w.completeActivityResponse(ctx, client, request, &protos.ActivityResponse{
+				InstanceId:      request.OrchestrationInstance.InstanceId,
+				TaskId:          request.TaskId,
+				CompletionToken: completionToken,
+				FailureDetails:  largepayload.FailureDetails(err),
+			})
+		}
+		w.logger.Errorf(
+			"%s/%s#%d: failed to hydrate activity payload; abandoning it: %v",
+			request.OrchestrationInstance.InstanceId,
+			request.Name,
+			request.TaskId,
+			err,
+		)
+		_ = w.wait(ctx, w.options.transientRetryMaxDelay)
 		return w.abandonActivity(ctx, client, completionToken)
 	}
 
@@ -653,17 +908,58 @@ func (w *TaskHubGrpcWorker) processActivity(
 		}
 	}
 	if err := largepayload.TransformActivityResponse(ctx, w.options.largePayloads, response); err != nil {
+		if !largepayload.IsPermanent(err) {
+			w.logger.Errorf(
+				"%s/%s#%d: failed to externalize activity response payload; abandoning it: %v",
+				request.OrchestrationInstance.InstanceId,
+				request.Name,
+				request.TaskId,
+				err,
+			)
+			_ = w.wait(ctx, w.options.transientRetryMaxDelay)
+			return w.abandonActivity(ctx, client, completionToken)
+		}
 		w.logger.Errorf(
-			"%s/%s#%d: failed to externalize activity response payload: %v",
+			"%s/%s#%d: activity response payload can never be stored; failing the activity: %v",
 			request.OrchestrationInstance.InstanceId,
 			request.Name,
 			request.TaskId,
 			err,
 		)
-		return w.abandonActivity(ctx, client, completionToken)
+		response.Result = nil
+		response.FailureDetails = largepayload.FailureDetails(err)
 	}
+	if failure := oversizedCompletionFailure(
+		api.ErrorTypeActivityResponseTooLarge,
+		"activity response",
+		proto.Size(response),
+		w.options.maxOrchestratorCompletionBytes,
+	); failure != nil {
+		// DTS would reject the completion, and an abandoned activity runs again.
+		w.logger.Errorf(
+			"%s/%s#%d: %s",
+			request.OrchestrationInstance.InstanceId,
+			request.Name,
+			request.TaskId,
+			failure.ErrorMessage,
+		)
+		response = &protos.ActivityResponse{
+			InstanceId:      response.InstanceId,
+			TaskId:          response.TaskId,
+			CompletionToken: response.CompletionToken,
+			FailureDetails:  failure,
+		}
+	}
+	return w.completeActivityResponse(ctx, client, request, response)
+}
 
-	err = w.executeRPCWithRetry(ctx, "complete activity task", func(callCtx context.Context) error {
+func (w *TaskHubGrpcWorker) completeActivityResponse(
+	ctx context.Context,
+	client protos.TaskHubSidecarServiceClient,
+	request *protos.ActivityRequest,
+	response *protos.ActivityResponse,
+) workItemSettlement {
+	err := w.executeRPCWithRetry(ctx, "complete activity task", func(callCtx context.Context) error {
 		_, callErr := client.CompleteActivityTask(callCtx, response)
 		return callErr
 	})
@@ -678,7 +974,7 @@ func (w *TaskHubGrpcWorker) processActivity(
 			return workItemOwnershipLost
 		}
 		w.logger.Errorf("%s/%s#%d: failed to complete activity work item: %v", request.OrchestrationInstance.InstanceId, request.Name, request.TaskId, err)
-		return w.abandonActivity(ctx, client, completionToken)
+		return w.abandonActivity(ctx, client, response.CompletionToken)
 	}
 	return workItemCompleted
 }
@@ -708,13 +1004,22 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 	if w.options.tracer != nil {
 		batchTrace = w.options.tracer.NewEntityBatch(entityID, batch)
 	}
+	originalState := batch.GetEntityState()
 	if err := largepayload.TransformEntityBatchRequest(ctx, w.options.largePayloads, batch); err != nil {
 		w.logger.Errorf("%s: failed to hydrate entity batch payloads: %v", request.GetInstanceId(), err)
 		if entityProcessingCanceled(ctx, err) {
 			return w.abandonEntity(ctx, client, completionToken)
 		}
 		failedAt := time.Now()
-		result := newEntityBatchFailure(completionToken, err)
+		var result *protos.EntityBatchResult
+		if largepayload.IsPermanent(err) {
+			result = failEntityOperations(completionToken, originalState, operationInfos, nil, largepayload.FailureDetails(err), failedAt)
+			if result, err = w.boundEntityBatchResult(ctx, request, operationInfos, result, failedAt); err != nil {
+				return w.abandonEntity(ctx, client, completionToken)
+			}
+		} else {
+			result = newEntityBatchFailure(completionToken, err)
+		}
 		outcome := w.completeEntityBatchResult(ctx, client, request.GetInstanceId(), result)
 		if outcome == workItemCompleted {
 			batchTrace.Emit(result, failedAt, failedAt)
@@ -751,7 +1056,14 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 		if entityProcessingCanceled(ctx, err) {
 			return w.abandonEntity(ctx, client, completionToken)
 		}
-		result = newEntityBatchFailure(completionToken, err)
+		if largepayload.IsPermanent(err) {
+			result = failEntityOperations(completionToken, originalState, operationInfos, result.Results, largepayload.FailureDetails(err), entityEndedAt)
+		} else {
+			result = newEntityBatchFailure(completionToken, err)
+		}
+	}
+	if result, err = w.boundEntityBatchResult(ctx, request, operationInfos, result, entityEndedAt); err != nil {
+		return w.abandonEntity(ctx, client, completionToken)
 	}
 
 	outcome := w.completeEntityBatchResult(ctx, client, request.GetInstanceId(), result)
@@ -759,6 +1071,127 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 		batchTrace.Emit(result, entityStartedAt, entityEndedAt)
 	}
 	return outcome
+}
+
+// boundEntityBatchResult replaces a result that exceeds the worker completion
+// bound, which DTS would reject, with per-operation failures that fit. It
+// returns an error only when it was canceled, and the work item must then be
+// abandoned.
+func (w *TaskHubGrpcWorker) boundEntityBatchResult(
+	ctx context.Context,
+	request *protos.EntityRequest,
+	operationInfos []*protos.OperationInfo,
+	result *protos.EntityBatchResult,
+	failedAt time.Time,
+) (*protos.EntityBatchResult, error) {
+	completionToken := result.GetCompletionToken()
+	if failure := oversizedCompletionFailure(
+		api.ErrorTypeEntityResultTooLarge,
+		"entity batch result",
+		proto.Size(result),
+		w.options.maxOrchestratorCompletionBytes,
+	); failure != nil {
+		w.logger.Errorf(
+			"%s: %s; failing the calls and dropping the signals of %d entity operations without applying them",
+			request.GetInstanceId(),
+			failure.ErrorMessage,
+			len(operationInfos),
+		)
+		executed := result.GetResults()
+		state := request.GetEntityState()
+		compact := &protos.TaskFailureDetails{ErrorType: failure.ErrorType, IsNonRetriable: true}
+		maxBytes := w.options.maxOrchestratorCompletionBytes
+		result = failEntityOperations(completionToken, state, operationInfos, executed, failure, failedAt)
+		if proto.Size(result) > maxBytes {
+			// The operations' own failures, or the diagnostic repeated for each
+			// operation, may be what doesn't fit; the log above keeps the message.
+			result = failEntityOperations(completionToken, state, operationInfos, nil, compact, failedAt)
+		}
+		if proto.Size(result) > maxBytes {
+			// The per-operation timestamps are optional.
+			result = failEntityOperations(completionToken, state, operationInfos, nil, compact, time.Time{})
+		}
+		if proto.Size(result) > maxBytes && w.options.largePayloads != nil {
+			// The unchanged state may have arrived inline, possibly below the
+			// store's threshold. Store it only now, when the send is otherwise
+			// known to fail. References are kept.
+			externalized, err := largepayload.ExternalizeAnySize(ctx, w.options.largePayloads, state)
+			if err != nil {
+				w.logger.Errorf("%s: failed to externalize the unchanged entity state for the failed batch: %v", request.GetInstanceId(), err)
+				if entityProcessingCanceled(ctx, err) {
+					return nil, err
+				}
+			} else {
+				result = failEntityOperations(completionToken, externalized, operationInfos, nil, compact, time.Time{})
+			}
+		}
+		if size := proto.Size(result); size > maxBytes {
+			w.logger.Errorf(
+				"%s: the entity's state and the routing of its %d operations alone take %d bytes, more than the %d-byte worker completion bound; the batch can't be settled",
+				request.GetInstanceId(), len(operationInfos), size, maxBytes,
+			)
+		}
+	}
+	return result, nil
+}
+
+// failEntityOperations settles a batch that can't be applied. DTS retries a
+// batch-level failure, so the batch instead keeps the entity's original state
+// and drops its actions, and every operation that hasn't already failed fails
+// with details. Successful operations keep their start and end times; the
+// others use failedAt, or no times when failedAt is zero.
+func failEntityOperations(
+	completionToken string,
+	originalState *wrapperspb.StringValue,
+	operationInfos []*protos.OperationInfo,
+	executed []*protos.OperationResult,
+	details *protos.TaskFailureDetails,
+	failedAt time.Time,
+) *protos.EntityBatchResult {
+	results := make([]*protos.OperationResult, len(operationInfos))
+	for i := range results {
+		if i < len(executed) && executed[i].GetFailure() != nil {
+			results[i] = executed[i]
+			continue
+		}
+		var startedAt, endedAt *timestamppb.Timestamp
+		if !failedAt.IsZero() {
+			startedAt, endedAt = timestamppb.New(failedAt), timestamppb.New(failedAt)
+		}
+		if i < len(executed) && executed[i].GetSuccess() != nil {
+			startedAt, endedAt = executed[i].GetSuccess().GetStartTimeUtc(), executed[i].GetSuccess().GetEndTimeUtc()
+		}
+		results[i] = &protos.OperationResult{ResultType: &protos.OperationResult_Failure{
+			Failure: &protos.OperationResultFailure{
+				FailureDetails: details,
+				StartTimeUtc:   startedAt,
+				EndTimeUtc:     endedAt,
+			},
+		}}
+	}
+	return &protos.EntityBatchResult{
+		CompletionToken: completionToken,
+		EntityState:     originalState,
+		Results:         results,
+		OperationInfos:  append([]*protos.OperationInfo(nil), operationInfos...),
+	}
+}
+
+// oversizedCompletionFailure returns a non-retriable failure when a completion
+// of size bytes exceeds maxBytes, or nil when it fits. kind describes the
+// completion in the failure message.
+func oversizedCompletionFailure(errorType api.ErrorType, kind string, size, maxBytes int) *protos.TaskFailureDetails {
+	if maxBytes <= 0 || size <= maxBytes {
+		return nil
+	}
+	return &protos.TaskFailureDetails{
+		ErrorType: string(errorType),
+		ErrorMessage: fmt.Sprintf(
+			"%s exceeds the %.2f MiB worker completion bound: %.2f MiB; configure large-payload externalization or reduce the payload size",
+			kind, float64(maxBytes)/(1024*1024), float64(size)/(1024*1024),
+		),
+		IsNonRetriable: true,
+	}
 }
 
 func executeEntitySafely(
