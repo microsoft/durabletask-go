@@ -1198,3 +1198,85 @@ func TestWorkerFailedReceiveFencesQueuedWorkImmediately(t *testing.T) {
 	// Queued work must not start between Recv failing and the connection retiring.
 	require.True(t, connection.isRetired())
 }
+func TestWorkerQueuedWorkItemsStartInDeliveryOrderWithSeveralQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(4)
+		client := &fakeSchedulerClient{stream: stream}
+		worker, activities := startBlockingActivityWorker(t, client, 2)
+		for _, id := range []string{"a1", "a2"} {
+			stream.results <- completionTestActivity(id)
+			require.Equal(t, id, awaitCompletionTest(t, activities.started))
+		}
+		stream.results <- completionTestActivity("a3")
+		stream.results <- completionTestActivity("a4")
+		synctest.Wait()
+		worker.mu.Lock()
+		queue := worker.run.activities
+		worker.mu.Unlock()
+		queue.mu.Lock()
+		waiting := queue.waiting
+		queue.mu.Unlock()
+		require.Equal(t, 2, waiting, "a3 and a4 must both be queued")
+
+		// Free one slot at a time: the older queued item takes each one.
+		activities.release("a2")
+		require.Equal(t, "a3", awaitCompletionTest(t, activities.started))
+		requireNoActivityStart(t, activities, "a4 must wait for the next free slot")
+		activities.release("a1")
+		require.Equal(t, "a4", awaitCompletionTest(t, activities.started))
+	})
+}
+func TestWorkerRetiredStreamDoesNotStartSettlementRecovery(t *testing.T) {
+	run := newRunLoopTestRun()
+	defer run.cancelIntake()
+	defer run.cancelProcessing()
+	c := &grpcWorkerConnection{cancelStream: func() {}, recoveryRequested: make(chan struct{}), recoveryDrained: make(chan struct{})}
+	require.True(t, c.registerWorkItem(run))
+	c.releaseLeases()
+	// A handler that finishes after its stream ended has no lease left to drain.
+	c.recordSettlement(workItemUnsettled)
+	require.False(t, c.recovering())
+	c.finishWorkItem(run)
+}
+
+func TestWorkerFailedReceiveEndsSettlementRecoveryWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		run := newRunLoopTestRun()
+		defer run.cancelIntake()
+		defer run.cancelProcessing()
+		stream := newFakeWorkItemStream(1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream.ctx = ctx
+		c := &grpcWorkerConnection{
+			stream:            stream,
+			cancelStream:      cancel,
+			recoveryRequested: make(chan struct{}),
+			recoveryDrained:   make(chan struct{}),
+		}
+		w := newFakeWorker(t, nil, WithWorkerSilentDisconnectTimeout(time.Hour))
+		done := make(chan error, 1)
+		go func() {
+			_, err := w.consumeConnection(run, c)
+			done <- err
+		}()
+		synctest.Wait()
+		// One handler is still running when another's settlement fails, so the
+		// watcher starts draining. Then the stream ends on its own.
+		require.True(t, c.registerWorkItem(run))
+		c.recordSettlement(workItemUnsettled)
+		require.True(t, c.recovering())
+		synctest.Wait()
+		stream.results <- fakeWorkItemResult{err: io.EOF}
+		synctest.Wait()
+		var err error
+		select {
+		case err = <-done:
+		default:
+		}
+		// Let the running handler finish before asserting, so a failure cannot
+		// leave the watcher waiting on it.
+		c.finishWorkItem(run)
+		require.ErrorIs(t, err, io.EOF, "the drain wait must end once the stream's leases are gone")
+	})
+}

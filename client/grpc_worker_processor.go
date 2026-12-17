@@ -51,6 +51,10 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 			w.logger.Warn("unconfirmed work item abandonment; draining the gRPC stream before reconnecting")
 			select {
 			case <-connection.recoveryDrained:
+			case <-connection.retiredSignal():
+				// The stream already ended and released every lease, so there
+				// is nothing left to drain before reconnecting.
+				return
 			case <-run.intakeCtx.Done():
 			case <-time.After(time.Until(connection.recoveryDeadline)):
 				if run.intakeCtx.Err() == nil {
@@ -158,10 +162,11 @@ func (w *TaskHubGrpcWorker) receiveWorkItem(run *grpcWorkerRun, connection *grpc
 // recvBeforeSilenceTimeout receives one message from a server stream, canceling
 // the stream and reporting errSilentDisconnect if nothing arrives before the
 // configured silent disconnect timeout. A message that is delivered
-// concurrently with the timeout is still returned: the stream is already
-// canceled and the following receive reports the disconnect, so the caller
-// never silently drops a delivered work item that the service considers
-// dispatched.
+// concurrently with the timeout is still returned rather than lost inside the
+// receive: the stream is already canceled and the following receive reports
+// the disconnect. Because the cancellation released that delivery's lease,
+// admission releases it without running it, logs the release, and the backend
+// redelivers it.
 //
 // A terminal error that races the timeout is only rewritten to
 // errSilentDisconnect when it is the cancellation the timer itself induced.
@@ -389,7 +394,9 @@ func (w *TaskHubGrpcWorker) dispatch(
 }
 
 // startWorkItem runs a work item that the receive loop admitted to a free slot.
-// The checks cover cancellation and recovery racing the free slot.
+// The checks cover retirement, cancellation and recovery racing the free slot,
+// in the same order as admitQueuedWorkItem, so a delivery is gated the same way
+// whether or not it had to queue.
 func (w *TaskHubGrpcWorker) startWorkItem(
 	run *grpcWorkerRun,
 	connection *grpcWorkerConnection,
@@ -397,6 +404,13 @@ func (w *TaskHubGrpcWorker) startWorkItem(
 	abandon func(context.Context),
 	process func(context.Context) workItemSettlement,
 ) error {
+	if connection.isRetired() {
+		// A delivery that raced the silence timeout arrives on a stream whose
+		// leases are already released; the backend redelivers it.
+		<-slots
+		w.releaseRetiredWorkItem(run, connection)
+		return nil
+	}
 	if err := run.intakeCtx.Err(); err != nil {
 		<-slots
 		defer connection.finishWorkItem(run)

@@ -621,7 +621,9 @@ func (c *grpcWorkerConnection) recordSettlement(outcome workItemSettlement) {
 	}
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	if !c.intakeClosed && !c.silenceExpired {
+	// A retired stream has already released its leases, so draining it first
+	// would only delay the reconnect.
+	if !c.intakeClosed && !c.silenceExpired && !c.retiredClosed {
 		c.intakeClosed = true
 		// Freeze the reset decision for this reconnect. Any later success
 		// resets the *next* reconnect without discounting this failure.
