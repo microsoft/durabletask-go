@@ -11,6 +11,7 @@ import (
 
 	"github.com/microsoft/durabletask-go/api"
 	"github.com/microsoft/durabletask-go/internal/protos"
+	"github.com/microsoft/durabletask-go/task"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -387,7 +388,9 @@ func TestWorkerCanceledDispatchWaitsForAbandonment(t *testing.T) {
 				defer run.cancelProcessing()
 				connection := &grpcWorkerConnection{}
 				require.True(t, connection.registerWorkItem(run))
-				slots := make(chan struct{}, 1)
+				queue := newWorkItemQueue(1)
+				defer queue.close()
+				slots := queue.slots
 				if phase == "waiting for slot" {
 					slots <- struct{}{}
 				} else {
@@ -400,7 +403,7 @@ func TestWorkerCanceledDispatchWaitsForAbandonment(t *testing.T) {
 				t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 				dispatchDone := make(chan error, 1)
 				go func() {
-					dispatchDone <- worker.dispatch(run, connection, slots,
+					dispatchDone <- worker.dispatch(run, connection, queue,
 						func(context.Context) {
 							close(started)
 							<-release
@@ -435,7 +438,12 @@ func TestWorkerCanceledDispatchWaitsForAbandonment(t *testing.T) {
 				}
 
 				releaseOnce.Do(func() { close(release) })
-				require.ErrorIs(t, awaitCompletionTest(t, dispatchDone), context.Canceled)
+				if phase == "waiting for slot" {
+					// The work item queued behind the busy slot; its dispatcher abandons it.
+					require.NoError(t, awaitCompletionTest(t, dispatchDone))
+				} else {
+					require.ErrorIs(t, awaitCompletionTest(t, dispatchDone), context.Canceled)
+				}
 				awaitCompletionTest(t, runDrained)
 				awaitCompletionTest(t, connectionDrained)
 				if phase == "waiting for slot" {
@@ -705,7 +713,7 @@ func TestWorkerStoppedDispatchDoesNotExecuteEvenWithFreeSlot(t *testing.T) {
 		connection := &grpcWorkerConnection{}
 		require.True(t, connection.registerWorkItem(run))
 		var abandoned bool
-		err := worker.dispatch(run, connection, run.activitySlots,
+		err := worker.dispatch(run, connection, run.activities,
 			func(context.Context) { abandoned = true },
 			func(context.Context) workItemSettlement {
 				t.Error("work was executed after logical intake stop")
@@ -713,7 +721,7 @@ func TestWorkerStoppedDispatchDoesNotExecuteEvenWithFreeSlot(t *testing.T) {
 			})
 		require.ErrorIs(t, err, context.Canceled)
 		require.True(t, abandoned)
-		require.Empty(t, run.activitySlots)
+		require.Empty(t, run.activities.slots)
 		run.pending.Wait()
 		run.cancelProcessing()
 	}
@@ -845,4 +853,430 @@ func TestWorkerIntakeStopRacingStreamOpenDoesNotEstablishCancelledStream(t *test
 	require.False(t, worker.Running())
 	require.EqualValues(t, 1, closer.closes.Load())
 	awaitCompletionTest(t, streamCtx.Done())
+}
+
+// blockingActivities is an activity executor whose handlers each block until
+// released by instance ID or until their context is canceled.
+type blockingActivities struct {
+	started  chan string
+	mu       sync.Mutex
+	releases map[string]chan struct{}
+	closed   bool
+}
+
+func newBlockingActivities(t *testing.T) *blockingActivities {
+	b := &blockingActivities{started: make(chan string, 16), releases: map[string]chan struct{}{}}
+	t.Cleanup(b.releaseAll)
+	return b
+}
+
+func (b *blockingActivities) gate(id string) chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	gate, ok := b.releases[id]
+	if !ok {
+		gate = make(chan struct{})
+		if b.closed {
+			close(gate)
+		}
+		b.releases[id] = gate
+	}
+	return gate
+}
+
+func (b *blockingActivities) release(id string) {
+	gate := b.gate(id)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-gate:
+	default:
+		close(gate)
+	}
+}
+
+func (b *blockingActivities) releaseAll() {
+	b.mu.Lock()
+	b.closed = true
+	ids := make([]string, 0, len(b.releases))
+	for id := range b.releases {
+		ids = append(ids, id)
+	}
+	b.mu.Unlock()
+	for _, id := range ids {
+		b.release(id)
+	}
+}
+
+func (b *blockingActivities) execute(ctx context.Context, id api.InstanceID, _ *protos.HistoryEvent) (*protos.HistoryEvent, error) {
+	b.started <- string(id)
+	select {
+	case <-b.gate(string(id)):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &protos.HistoryEvent{EventType: &protos.HistoryEvent_TaskCompleted{
+		TaskCompleted: &protos.TaskCompletedEvent{},
+	}}, nil
+}
+
+// startBlockingActivityWorker starts a worker whose activities block until
+// released. Its silence timeout is long enough not to fire on its own.
+func startBlockingActivityWorker(
+	t *testing.T,
+	client *fakeSchedulerClient,
+	activityLimit int,
+) (*TaskHubGrpcWorker, *blockingActivities) {
+	t.Helper()
+	worker := newFakeWorker(t, client,
+		WithMaxConcurrentActivityWorkItems(activityLimit),
+		WithWorkerSilentDisconnectTimeout(time.Hour),
+	)
+	activities := newBlockingActivities(t)
+	worker.executor = &recordingExecutor{
+		executeOrchestrator: func(context.Context, api.InstanceID, []*protos.HistoryEvent, []*protos.HistoryEvent) (*task.ExecutionResults, error) {
+			return &task.ExecutionResults{Response: &protos.OrchestratorResponse{}}, nil
+		},
+		executeActivity: activities.execute,
+	}
+	require.NoError(t, worker.Start(context.Background()))
+	t.Cleanup(func() {
+		activities.releaseAll()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, worker.Shutdown(ctx))
+	})
+	return worker, activities
+}
+
+// requireNoActivityStart must run inside a synctest bubble: it waits until
+// every worker goroutine is blocked before checking.
+func requireNoActivityStart(t *testing.T, activities *blockingActivities, why string) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case id := <-activities.started:
+		t.Fatalf("activity %q started: %s", id, why)
+	default:
+	}
+}
+
+func completionTestOrchestration(token string) fakeWorkItemResult {
+	return fakeWorkItemResult{item: &protos.WorkItem{
+		CompletionToken: token,
+		Request: &protos.WorkItem_OrchestratorRequest{OrchestratorRequest: &protos.OrchestratorRequest{
+			InstanceId: token,
+		}},
+	}}
+}
+
+func (c *fakeSchedulerClient) counts() (orchestrationCompletions, activityCompletions, activityAbandons int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.orchestrationCompletions), len(c.activityCompletions), c.activityAbandons
+}
+
+func TestWorkerSaturatedKindDoesNotBlockOtherKinds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(4)
+		client := &fakeSchedulerClient{stream: stream}
+		_, activities := startBlockingActivityWorker(t, client, 1)
+
+		// The backend delivers a second activity while the only activity slot
+		// is busy, followed by an orchestration.
+		stream.results <- completionTestActivity("a1")
+		require.Equal(t, "a1", awaitCompletionTest(t, activities.started))
+		stream.results <- completionTestActivity("a2")
+		stream.results <- completionTestOrchestration("orchestration")
+		synctest.Wait()
+		orchestrations, _, _ := client.counts()
+		require.Equal(t, 1, orchestrations, "an orchestration must not wait behind a saturated activity slot")
+		requireNoActivityStart(t, activities, "a2 must wait for the activity slot")
+
+		activities.release("a1")
+		require.Equal(t, "a2", awaitCompletionTest(t, activities.started))
+		activities.release("a2")
+		synctest.Wait()
+		_, completions, abandons := client.counts()
+		require.Equal(t, 2, completions)
+		require.Zero(t, abandons)
+	})
+}
+
+func TestWorkerQueuedWorkItemsStartInDeliveryOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(4)
+		client := &fakeSchedulerClient{stream: stream}
+		_, activities := startBlockingActivityWorker(t, client, 1)
+
+		stream.results <- completionTestActivity("a1")
+		require.Equal(t, "a1", awaitCompletionTest(t, activities.started))
+		// Back to back, with no barrier between the deliveries.
+		stream.results <- completionTestActivity("a2")
+		stream.results <- completionTestActivity("a3")
+		requireNoActivityStart(t, activities, "the activity slot is busy")
+
+		activities.release("a1")
+		require.Equal(t, "a2", awaitCompletionTest(t, activities.started))
+		requireNoActivityStart(t, activities, "a3 must wait for a2's slot")
+		activities.release("a2")
+		require.Equal(t, "a3", awaitCompletionTest(t, activities.started))
+	})
+}
+
+func TestWorkerShutdownAbandonsQueuedWorkItem(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(2)
+		client := &fakeSchedulerClient{stream: stream}
+		worker, activities := startBlockingActivityWorker(t, client, 1)
+		stream.results <- completionTestActivity("a1")
+		require.Equal(t, "a1", awaitCompletionTest(t, activities.started))
+		stream.results <- completionTestActivity("a2")
+		synctest.Wait()
+		require.Empty(t, stream.results)
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownDone := make(chan error, 1)
+		go func() { shutdownDone <- worker.Shutdown(shutdownCtx) }()
+		synctest.Wait()
+		_, _, abandons := client.counts()
+		client.mu.Lock()
+		streamErr := stream.ctx.Err()
+		client.mu.Unlock()
+		// Release the running activity before asserting, so a failure cannot
+		// leave shutdown waiting on it.
+		activities.release("a1")
+		require.Equal(t, 1, abandons, "a queued work item must be abandoned when intake stops")
+		require.NoError(t, streamErr, "the stream must hold its leases while a1 still runs")
+		require.NoError(t, awaitCompletionTest(t, shutdownDone))
+		requireNoActivityStart(t, activities, "queued work ran after intake stopped")
+		_, completions, _ := client.counts()
+		require.Equal(t, 1, completions)
+	})
+}
+
+func TestWorkerStreamEndDropsQueuedWorkItems(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(8)
+		client := &fakeSchedulerClient{stream: stream}
+		_, activities := startBlockingActivityWorker(t, client, 2)
+		for _, id := range []string{"a1", "a2"} {
+			stream.results <- completionTestActivity(id)
+			require.Equal(t, id, awaitCompletionTest(t, activities.started))
+		}
+		// a3 waits in the dispatcher and a4 behind it in the queue.
+		stream.results <- completionTestActivity("a3")
+		stream.results <- completionTestActivity("a4")
+		synctest.Wait()
+		// The stream ends. The backend releases the queued deliveries' leases
+		// and redelivers them.
+		stream.results <- fakeWorkItemResult{err: io.EOF}
+		synctest.Wait()
+		require.Empty(t, stream.results)
+
+		activities.release("a1")
+		requireNoActivityStart(t, activities, "queued work from an ended stream must not run")
+		activities.release("a2")
+		requireNoActivityStart(t, activities, "queued work from an ended stream must not run")
+		_, completions, abandons := client.counts()
+		require.Equal(t, 2, completions)
+		require.Zero(t, abandons, "the ended stream's leases are already released")
+	})
+}
+
+// heldCancellationStream models a transport that is slow to report its own
+// cancellation: after the stream context ends, Recv returns only once hold is
+// closed.
+type heldCancellationStream struct {
+	*fakeWorkItemsStream
+	hold chan struct{}
+}
+
+func (s *heldCancellationStream) Recv() (*protos.WorkItem, error) {
+	select {
+	case result := <-s.results:
+		return result.item, result.err
+	case <-s.ctx.Done():
+		<-s.hold
+		return nil, s.ctx.Err()
+	}
+}
+
+func TestWorkerSilenceTimeoutDropsQueuedWorkItemBeforeRecvReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(2)
+		fake := &fakeSchedulerClient{stream: stream}
+		held := &heldCancellationStream{fakeWorkItemsStream: stream, hold: make(chan struct{})}
+		var holdOnce sync.Once
+		releaseHold := func() { holdOnce.Do(func() { close(held.hold) }) }
+		client := &openingSchedulerClient{
+			fakeSchedulerClient: fake,
+			open: func(ctx context.Context) (protos.TaskHubSidecarService_GetWorkItemsClient, error) {
+				fake.mu.Lock()
+				stream.ctx = ctx
+				fake.mu.Unlock()
+				return held, nil
+			},
+		}
+		worker := newFakeWorker(t, fake, WithMaxConcurrentActivityWorkItems(1))
+		worker.clientFactory = func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+			return client, nil, nil
+		}
+		activities := newBlockingActivities(t)
+		worker.executor = &recordingExecutor{executeActivity: activities.execute}
+		require.NoError(t, worker.Start(context.Background()))
+		t.Cleanup(func() {
+			releaseHold()
+			activities.releaseAll()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, worker.Shutdown(ctx))
+		})
+
+		stream.results <- completionTestActivity("a1")
+		require.Equal(t, "a1", awaitCompletionTest(t, activities.started))
+		stream.results <- completionTestActivity("a2")
+		synctest.Wait()
+		require.Empty(t, stream.results)
+
+		// The silence timeout cancels the stream, releasing a2's lease, but
+		// Recv has not reported the cancellation yet.
+		time.Sleep(2 * worker.options.silentDisconnectTimeout)
+		synctest.Wait()
+		fake.mu.Lock()
+		streamErr := stream.ctx.Err()
+		fake.mu.Unlock()
+		require.Error(t, streamErr)
+
+		activities.release("a1")
+		requireNoActivityStart(t, activities, "queued work ran after the silence timeout released its lease")
+		releaseHold()
+		requireNoActivityStart(t, activities, "queued work ran after the silence timeout released its lease")
+		_, _, abandons := fake.counts()
+		require.Zero(t, abandons)
+	})
+}
+
+func TestWorkerForcedShutdownSettlesQueuedWorkItems(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(4)
+		client := &fakeSchedulerClient{stream: stream}
+		worker, activities := startBlockingActivityWorker(t, client, 2)
+		for _, id := range []string{"a1", "a2"} {
+			stream.results <- completionTestActivity(id)
+			require.Equal(t, id, awaitCompletionTest(t, activities.started))
+		}
+		// a3 waits in the dispatcher and a4 behind it in the queue.
+		stream.results <- completionTestActivity("a3")
+		stream.results <- completionTestActivity("a4")
+		synctest.Wait()
+
+		// The shutdown deadline has already passed, so processing is canceled
+		// at once while queued work is still waiting.
+		expired, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, worker.Shutdown(expired), context.Canceled)
+		waitCtx, stopWait := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopWait()
+		require.NoError(t, worker.Wait(waitCtx), "queued work items must not keep a forced shutdown from finishing")
+		requireNoActivityStart(t, activities, "queued work ran after shutdown")
+	})
+}
+
+func TestWorkerFailedReceiveFencesQueuedWorkImmediately(t *testing.T) {
+	worker := newFakeWorker(t, &fakeSchedulerClient{})
+	run := newRunLoopTestRun()
+	defer run.cancelProcessing()
+	defer run.cancelIntake()
+	stream := newFakeWorkItemStream(1)
+	stream.ctx = context.Background()
+	stream.results <- fakeWorkItemResult{err: io.EOF}
+	connection := &grpcWorkerConnection{stream: stream, cancelStream: func() {}}
+	_, err := worker.receiveWorkItem(run, connection)
+	require.ErrorIs(t, err, io.EOF)
+	// Queued work must not start between Recv failing and the connection retiring.
+	require.True(t, connection.isRetired())
+}
+func TestWorkerQueuedWorkItemsStartInDeliveryOrderWithSeveralQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newFakeWorkItemStream(4)
+		client := &fakeSchedulerClient{stream: stream}
+		worker, activities := startBlockingActivityWorker(t, client, 2)
+		for _, id := range []string{"a1", "a2"} {
+			stream.results <- completionTestActivity(id)
+			require.Equal(t, id, awaitCompletionTest(t, activities.started))
+		}
+		stream.results <- completionTestActivity("a3")
+		stream.results <- completionTestActivity("a4")
+		synctest.Wait()
+		worker.mu.Lock()
+		queue := worker.run.activities
+		worker.mu.Unlock()
+		queue.mu.Lock()
+		waiting := queue.waiting
+		queue.mu.Unlock()
+		require.Equal(t, 2, waiting, "a3 and a4 must both be queued")
+
+		// Free one slot at a time: the older queued item takes each one.
+		activities.release("a2")
+		require.Equal(t, "a3", awaitCompletionTest(t, activities.started))
+		requireNoActivityStart(t, activities, "a4 must wait for the next free slot")
+		activities.release("a1")
+		require.Equal(t, "a4", awaitCompletionTest(t, activities.started))
+	})
+}
+func TestWorkerRetiredStreamDoesNotStartSettlementRecovery(t *testing.T) {
+	run := newRunLoopTestRun()
+	defer run.cancelIntake()
+	defer run.cancelProcessing()
+	c := &grpcWorkerConnection{cancelStream: func() {}, recoveryRequested: make(chan struct{}), recoveryDrained: make(chan struct{})}
+	require.True(t, c.registerWorkItem(run))
+	c.releaseLeases()
+	// A handler that finishes after its stream ended has no lease left to drain.
+	c.recordSettlement(workItemUnsettled)
+	require.False(t, c.recovering())
+	c.finishWorkItem(run)
+}
+
+func TestWorkerFailedReceiveEndsSettlementRecoveryWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		run := newRunLoopTestRun()
+		defer run.cancelIntake()
+		defer run.cancelProcessing()
+		stream := newFakeWorkItemStream(1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream.ctx = ctx
+		c := &grpcWorkerConnection{
+			stream:            stream,
+			cancelStream:      cancel,
+			recoveryRequested: make(chan struct{}),
+			recoveryDrained:   make(chan struct{}),
+		}
+		w := newFakeWorker(t, nil, WithWorkerSilentDisconnectTimeout(time.Hour))
+		done := make(chan error, 1)
+		go func() {
+			_, err := w.consumeConnection(run, c)
+			done <- err
+		}()
+		synctest.Wait()
+		// One handler is still running when another's settlement fails, so the
+		// watcher starts draining. Then the stream ends on its own.
+		require.True(t, c.registerWorkItem(run))
+		c.recordSettlement(workItemUnsettled)
+		require.True(t, c.recovering())
+		synctest.Wait()
+		stream.results <- fakeWorkItemResult{err: io.EOF}
+		synctest.Wait()
+		var err error
+		select {
+		case err = <-done:
+		default:
+		}
+		// Let the running handler finish before asserting, so a failure cannot
+		// leave the watcher waiting on it.
+		c.finishWorkItem(run)
+		require.ErrorIs(t, err, io.EOF, "the drain wait must end once the stream's leases are gone")
+	})
 }
