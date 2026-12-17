@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/durabletask-go/api"
+	"github.com/microsoft/durabletask-go/internal/largepayload"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,6 +26,17 @@ func TestMemoryStoreRoundTripCopiesPayload(t *testing.T) {
 	again, err := store.Resolve(context.Background(), location)
 	require.NoError(t, err)
 	require.Equal(t, []byte("payload"), again)
+}
+
+func TestMemoryStoreReportsUnknownReferencesAsPermanent(t *testing.T) {
+	location, err := NewMemoryStore().Store(context.Background(), []byte("payload"))
+	require.NoError(t, err)
+	// A reference from another process or store instance can never resolve.
+	for _, unknown := range []string{location, "file://sha256/abc"} {
+		_, err = NewMemoryStore().Resolve(context.Background(), unknown)
+		require.ErrorIs(t, err, api.ErrLargePayloadReference)
+		require.True(t, largepayload.IsPermanent(err))
+	}
 }
 
 func TestFileStoreRoundTripAndLimit(t *testing.T) {

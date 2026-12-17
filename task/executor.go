@@ -179,11 +179,7 @@ func (te *taskExecutor) ExecuteActivity(ctx context.Context, id api.InstanceID, 
 		// No clean way to deal with this other than to abandon it
 		return nil, fmt.Errorf("unexpected event type for ExecuteActivity: %v", e.EventType)
 	}
-	activityVersion := ts.GetVersion().GetValue()
-	versionErr := te.versioning.check(activityVersion)
-	if versionErr != nil && allowsUnversionedTask(te.unversionedActivities, ts.GetName(), activityVersion) {
-		versionErr = nil
-	}
+	versionErr := te.activityVersionError(ts.GetName(), ts.GetVersion().GetValue())
 	if versionErr != nil && te.versioning.FailureStrategy == VersionFailureReject {
 		return nil, versionErr
 	}
@@ -248,6 +244,58 @@ func (te *taskExecutor) ExecuteActivity(ctx context.Context, id api.InstanceID, 
 	return helpers.NewTaskCompletedEvent(e.EventId, rawResult), nil
 }
 
+// PrecheckOrchestrator returns the error ExecuteOrchestrator would return to
+// reject the work item for its version or registration, or nil. The checks read
+// only the orchestration's name and version, so the worker runs them before it
+// reads large payloads: a work item meant for another worker version is
+// rejected rather than failed for a payload this worker can't read.
+func (te *taskExecutor) PrecheckOrchestrator(
+	oldEvents, newEvents []*protos.HistoryEvent,
+	entityParameters *protos.OrchestratorEntityParameters,
+) error {
+	if _, err := validateEntityParameters(entityParameters); err != nil {
+		return err
+	}
+	if isRewindRequest(oldEvents, newEvents) {
+		return nil
+	}
+	started := startedEvent(oldEvents, newEvents)
+	_, rejectErr := te.orchestratorRejection(started.GetName(), started.GetVersion().GetValue())
+	return rejectErr
+}
+
+// PrecheckActivity returns the error ExecuteActivity would return to reject the
+// work item for its version, or nil. See PrecheckOrchestrator.
+func (te *taskExecutor) PrecheckActivity(name, version string) error {
+	if err := te.activityVersionError(name, version); err != nil && te.versioning.FailureStrategy == VersionFailureReject {
+		return err
+	}
+	return nil
+}
+
+// orchestratorRejection returns a version error to fail the orchestration with,
+// or an error that rejects the work item.
+func (te *taskExecutor) orchestratorRejection(name, version string) (versionErr, rejectErr error) {
+	if err := te.versioning.check(version); err != nil && !allowsUnversionedTask(te.unversionedOrchestrators, name, version) {
+		if te.versioning.FailureStrategy == VersionFailureReject {
+			return nil, err
+		}
+		return err, nil
+	}
+	if te.orchestratorNotFound == OrchestratorNotFoundReject && name != "" && !te.Registry.hasOrchestrator(name, version) {
+		return nil, newTaskNotRegisteredError(orchestratorTaskNotFoundErrorType, name, version)
+	}
+	return nil, nil
+}
+
+func (te *taskExecutor) activityVersionError(name, version string) error {
+	err := te.versioning.check(version)
+	if err != nil && allowsUnversionedTask(te.unversionedActivities, name, version) {
+		return nil
+	}
+	return err
+}
+
 // ExecuteOrchestrator implements Executor and executes an orchestrator function in the current goroutine.
 func (te *taskExecutor) ExecuteOrchestrator(
 	ctx context.Context,
@@ -266,11 +314,11 @@ func (te *taskExecutor) ExecuteOrchestrator(
 	started := startedEvent(oldEvents, newEvents)
 	name := started.GetName()
 	version := started.GetVersion().GetValue()
-	if versionErr := te.versioning.check(version); versionErr != nil &&
-		!allowsUnversionedTask(te.unversionedOrchestrators, name, version) {
-		if te.versioning.FailureStrategy == VersionFailureReject {
-			return nil, versionErr
-		}
+	versionErr, rejectErr := te.orchestratorRejection(name, version)
+	if rejectErr != nil {
+		return nil, rejectErr
+	}
+	if versionErr != nil {
 		return &ExecutionResults{
 			Response: &protos.OrchestratorResponse{
 				InstanceId: string(id),
@@ -285,15 +333,6 @@ func (te *taskExecutor) ExecuteOrchestrator(
 				},
 			},
 		}, nil
-	}
-	if te.orchestratorNotFound == OrchestratorNotFoundReject && name != "" {
-		if !te.Registry.hasOrchestrator(name, version) {
-			return nil, newTaskNotRegisteredError(
-				orchestratorTaskNotFoundErrorType,
-				name,
-				version,
-			)
-		}
 	}
 	orchestrationCtx := newOrchestrationContext(
 		te.Registry,

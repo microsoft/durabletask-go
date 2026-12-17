@@ -2,6 +2,7 @@ package payload
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"crypto/md5" //nolint:gosec // Azure Blob uses MD5 as a transport checksum.
@@ -27,6 +28,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/microsoft/durabletask-go/api"
 	"github.com/microsoft/durabletask-go/internal/bloberrors"
+	"github.com/microsoft/durabletask-go/internal/payloaderr"
 )
 
 const (
@@ -295,7 +297,7 @@ func (s *AzureBlobStore) Store(ctx context.Context, payload []byte) (string, err
 			return s.blobURL(name).String(), nil
 		}
 		if attempt > 0 || !bloberror.HasCode(err, bloberror.ContainerNotFound) {
-			return "", fmt.Errorf("upload Azure Blob payload: %w", bloberrors.Sanitize(err))
+			return "", classifyAzureBlobError(fmt.Errorf("upload Azure Blob payload: %w", bloberrors.Sanitize(err)))
 		}
 		s.invalidateContainer(generation)
 	}
@@ -406,22 +408,14 @@ func (s *AzureBlobStore) download(ctx context.Context, ref azureBlobReference) (
 				ref.container,
 			)
 		}
-		return nil, fmt.Errorf("download Azure Blob payload: %w", bloberrors.Sanitize(err))
+		return nil, classifyAzureBlobError(fmt.Errorf("download Azure Blob payload: %w", bloberrors.Sanitize(err)))
 	}
 	defer response.Body.Close() //nolint:errcheck // read-only cleanup
 	if response.ContentLength != nil && *response.ContentLength > int64(s.maxPayloadBytes)*2 {
 		return nil, fmt.Errorf("%w: compressed payload exceeds configured bound", api.ErrLargePayloadTooLarge)
 	}
-	reader := io.Reader(response.Body)
-	if response.ContentEncoding != nil && strings.EqualFold(*response.ContentEncoding, "gzip") {
-		gzipReader, gzipErr := gzip.NewReader(reader)
-		if gzipErr != nil {
-			return nil, fmt.Errorf("%w: invalid gzip payload", api.ErrLargePayloadIntegrity)
-		}
-		defer gzipReader.Close() //nolint:errcheck // read-only cleanup
-		reader = gzipReader
-	}
-	payload, err := readBounded(reader, s.maxPayloadBytes)
+	compressed := response.ContentEncoding != nil && strings.EqualFold(*response.ContentEncoding, "gzip")
+	payload, err := readBlobBody(response.Body, compressed, s.maxPayloadBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +423,42 @@ func (s *AzureBlobStore) download(ctx context.Context, ref azureBlobReference) (
 		return nil, err
 	}
 	return payload, nil
+}
+
+func readBlobBody(body io.Reader, compressed bool, maxPayloadBytes int) ([]byte, error) {
+	if compressed {
+		source := &eofTrackingReader{reader: body}
+		gzipReader, err := gzip.NewReader(source)
+		if err != nil {
+			return nil, classifyBlobReadError(err, source.cleanEOF)
+		}
+		defer gzipReader.Close() //nolint:errcheck // read-only cleanup
+		payload, err := readBounded(gzipReader, maxPayloadBytes)
+		if err != nil && !errors.Is(err, api.ErrLargePayloadTooLarge) {
+			return nil, classifyBlobReadError(err, source.cleanEOF)
+		}
+		return payload, err
+	}
+	payload, err := readBounded(body, maxPayloadBytes)
+	if err != nil && !errors.Is(err, api.ErrLargePayloadTooLarge) {
+		return nil, classifyBlobReadError(err, false)
+	}
+	return payload, err
+}
+
+// eofTrackingReader records whether the response body ended cleanly, so that a
+// gzip stream that ends early can be told apart from a connection cut short.
+type eofTrackingReader struct {
+	reader   io.Reader
+	cleanEOF bool
+}
+
+func (r *eofTrackingReader) Read(buffer []byte) (int, error) {
+	n, err := r.reader.Read(buffer)
+	if err == io.EOF {
+		r.cleanEOF = true
+	}
+	return n, err
 }
 
 // ensureContainer creates the payload container once and caches the result.
@@ -473,7 +503,7 @@ func (s *AzureBlobStore) ensureContainer(ctx context.Context) (uint64, error) {
 			// next caller retries initialization with its own context.
 			s.containerMu.Unlock()
 			close(done)
-			return 0, fmt.Errorf("create Azure Blob payload container: %w", bloberrors.Sanitize(err))
+			return 0, classifyAzureBlobError(fmt.Errorf("create Azure Blob payload container: %w", bloberrors.Sanitize(err)))
 		}
 		s.nextContainerGeneration++
 		generation := s.nextContainerGeneration
@@ -726,13 +756,14 @@ func gzipPayload(payload []byte) ([]byte, error) {
 func readBounded(reader io.Reader, max int) ([]byte, error) {
 	payload, err := io.ReadAll(io.LimitReader(reader, int64(max)+1))
 	if err != nil {
-		return nil, fmt.Errorf("read Azure Blob payload: %w", bloberrors.Sanitize(err))
+		return nil, err
 	}
 	if len(payload) > max {
 		return nil, fmt.Errorf("%w: payload exceeds %d bytes", api.ErrLargePayloadTooLarge, max)
 	}
 	return payload, nil
 }
+
 
 func verifyMetadata(payload []byte, metadata map[string]*string) error {
 	size, hasSize := metadataValue(metadata, "durabletask_size")
@@ -762,4 +793,37 @@ func metadataValue(metadata map[string]*string, name string) (*string, bool) {
 		}
 	}
 	return nil, false
+}
+
+// classifyAzureBlobError marks request failures that a retry with the same
+// configuration cannot fix, such as authorization or validation rejections, as
+// permanent. Like the .NET and Java Azure Blob payload stores, it treats 4xx
+// responses as permanent except timeouts (408) and throttling (429). Conflicts
+// (409), such as a container that is still being deleted, also stay retriable.
+func classifyAzureBlobError(err error) error {
+	var response *azcore.ResponseError
+	if !errors.As(err, &response) {
+		return err
+	}
+	switch status := response.StatusCode; {
+	case status < 400 || status >= 500:
+		return err
+	case status == http.StatusRequestTimeout, status == http.StatusConflict, status == http.StatusTooManyRequests:
+		return err
+	}
+	return payloaderr.Permanent(err)
+}
+// classifyBlobReadError reports corrupt compressed data as an integrity
+// failure, which can never succeed on retry. A gzip stream that ends early,
+// including an empty body, is corrupt only if the response body itself ended
+// cleanly. Other read and
+// transport errors, including cancellation, keep their cause and stay
+// retriable.
+func classifyBlobReadError(err error, bodyEnded bool) error {
+	var corrupt flate.CorruptInputError
+	if errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) || errors.As(err, &corrupt) ||
+		(bodyEnded && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF))) {
+		return fmt.Errorf("%w: invalid gzip payload: %w", api.ErrLargePayloadIntegrity, bloberrors.Sanitize(err))
+	}
+	return fmt.Errorf("read Azure Blob payload: %w", bloberrors.Sanitize(err))
 }

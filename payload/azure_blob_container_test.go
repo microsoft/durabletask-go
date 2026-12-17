@@ -12,6 +12,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/microsoft/durabletask-go/internal/largepayload"
 	"github.com/stretchr/testify/require"
 )
 
@@ -400,4 +401,36 @@ func TestAzureBlobStoreStaleContainerNotFoundKeepsNewerInitialization(t *testing
 	require.NoError(t, err)
 	require.Equal(t, int64(2), backend.createCalls.Load(),
 		"the stale failure must not invalidate the newer initialization")
+}
+
+func TestAzureBlobStoreClassifiesPermanentFailures(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		permanent bool
+	}{
+		{"forbidden", blobCodeError(http.StatusForbidden, bloberror.AuthorizationPermissionMismatch), true},
+		{"bad request", blobCodeError(http.StatusBadRequest, bloberror.InvalidInput), true},
+		{"timeout", blobCodeError(http.StatusRequestTimeout, bloberror.OperationTimedOut), false},
+		{"conflict", blobCodeError(http.StatusConflict, bloberror.LeaseIDMismatchWithBlobOperation), false},
+		{"throttled", blobCodeError(http.StatusTooManyRequests, bloberror.ServerBusy), false},
+		{"server error", blobCodeError(http.StatusInternalServerError, bloberror.InternalError), false},
+		{"network", errors.New("connection reset"), false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for _, stage := range []string{"create", "upload"} {
+				backend := &blobBackend{}
+				if stage == "create" {
+					backend.createResult = func(context.Context, int) error { return test.err }
+				} else {
+					backend.uploadResult = func(context.Context, int) error { return test.err }
+				}
+				store := newScriptedAzureBlobStore(t, backend)
+				_, err := store.Store(context.Background(), []byte("payload"))
+				require.ErrorIs(t, err, test.err, stage)
+				require.Equal(t, test.permanent, largepayload.IsPermanent(err), stage)
+			}
+		})
+	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -57,13 +56,13 @@ func (s *MemoryStore) Resolve(ctx context.Context, location string) ([]byte, err
 		return nil, err
 	}
 	if !strings.HasPrefix(location, "memory://sha256/") {
-		return nil, errors.New("invalid memory payload location")
+		return nil, fmt.Errorf("%w: invalid memory payload location", api.ErrLargePayloadReference)
 	}
 	s.mu.RLock()
 	payload, ok := s.payloads[location]
 	s.mu.RUnlock()
 	if !ok {
-		return nil, errors.New("large payload was not found")
+		return nil, fmt.Errorf("%w: payload was not found in this memory store", api.ErrLargePayloadReference)
 	}
 	if len(payload) > s.maxBytes {
 		return nil, fmt.Errorf("%w: %d bytes exceeds %d", api.ErrLargePayloadTooLarge, len(payload), s.maxBytes)
