@@ -38,7 +38,9 @@
 // SignalEntity returns an error wrapping [api.ErrInvalidArgument] if a signal
 // doesn't fit with the entity's current state. Calls that don't fit when they
 // are dispatched fail; signals are dropped, and the host logs a warning, which
-// [New] also reports with [testing.TB.Log].
+// [New] also reports with [testing.TB.Log]. The host does the same when it
+// skips an orchestration that an entity starts with the ID of an instance that
+// isn't terminal.
 // An entity batch whose result exceeds 4 MiB isn't applied, and its calls fail
 // with the non-retriable error type EntityResultTooLarge.
 // Entity query pages contain at most 100 entries and 64 MiB of serialized data;
@@ -79,19 +81,24 @@ const maxReceiveMessageSize = 64 << 20
 type Option func(*options)
 
 type options struct {
-	logger              api.Logger
-	workerOptions       []client.TaskHubGrpcWorkerOption
-	clientOptions       []client.TaskHubGrpcClientOption
-	workerDialOptions   []grpc.DialOption
-	clientDialOptions   []grpc.DialOption
-	reportDroppedSignal func(message string)
+	logger            api.Logger
+	workerOptions     []client.TaskHubGrpcWorkerOption
+	clientOptions     []client.TaskHubGrpcClientOption
+	workerDialOptions []grpc.DialOption
+	clientDialOptions []grpc.DialOption
+	reportWarning     func(message string)
 }
 
 // WithLogger sets the logger used by the worker, client, and in-memory
-// service. The service logs a warning when it drops an entity signal. By
-// default, the host discards log output.
+// service. The service logs a warning when it drops an entity signal or skips
+// an entity-started orchestration. By default, or if logger is nil, the host
+// discards log output.
 func WithLogger(logger api.Logger) Option {
-	return func(o *options) { o.logger = logger }
+	return func(o *options) {
+		if logger != nil {
+			o.logger = logger
+		}
+	}
 }
 
 // WithWorkerOptions adds options for the host's worker, such as a data
@@ -144,13 +151,14 @@ type Host struct {
 
 // New starts a [Host] for a test and closes it when the test and its subtests finish.
 // It stops the test with [testing.TB.Fatal] if the host can't start. The host
-// also reports entity signals that the service drops with [testing.TB.Log].
+// also reports entity signals that the service drops, and entity-started
+// orchestrations that it skips, with [testing.TB.Log].
 func New(tb testing.TB, registry *task.TaskRegistry, opts ...Option) *Host {
 	tb.Helper()
-	logDroppedSignals := func(o *options) {
-		o.reportDroppedSignal = func(message string) { tb.Log(message) }
+	logWarnings := func(o *options) {
+		o.reportWarning = func(message string) { tb.Log(message) }
 	}
-	host, err := NewHost(tb.Context(), registry, append([]Option{logDroppedSignals}, opts...)...)
+	host, err := NewHost(tb.Context(), registry, append([]Option{logWarnings}, opts...)...)
 	if err != nil {
 		tb.Fatalf("failed to start durable task test host: %v", err)
 	}
@@ -183,7 +191,7 @@ func NewHost(ctx context.Context, registry *task.TaskRegistry, opts ...Option) (
 
 	h := &Host{
 		backend: inmemory.NewServer(inmemory.WithLogger(o.logger),
-			inmemory.WithDroppedSignalReporter(o.reportDroppedSignal)),
+			inmemory.WithWarningReporter(o.reportWarning)),
 		server:   grpc.NewServer(inmemory.ServerOptions()...),
 		listener: bufconn.Listen(bufferSize),
 	}

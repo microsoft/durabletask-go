@@ -286,22 +286,27 @@ func (s *Server) rejectOversizedOperationsLocked(e *entity, events []*protos.His
 	}
 }
 
-// reportDroppedSignalLocked logs a warning for an entity signal that the
-// service drops, which has no caller to notify, and passes the warning to the
-// dropped-signal reporter, if any.
+// reportDroppedSignalLocked warns about an entity signal that the service
+// drops, which has no caller to notify.
 func (s *Server) reportDroppedSignalLocked(signal *protos.EntityOperationSignaledEvent, reason string) {
-	message := fmt.Sprintf("in-memory durable task service dropped entity signal %s: %s", signal.GetRequestId(), reason)
+	s.warnLocked(fmt.Sprintf("in-memory durable task service dropped entity signal %s: %s", signal.GetRequestId(), reason))
+}
+
+// warnLocked logs a warning about work that the service silently skips and
+// passes it to the warning reporter, if any.
+func (s *Server) warnLocked(message string) {
 	s.logger.Warn(message)
-	if s.reportDroppedSignal != nil && !s.closed {
-		s.reportDroppedSignal(message)
+	if s.reportWarning != nil && !s.closed {
+		s.reportWarning(message)
 	}
 }
 
-// WithDroppedSignalReporter sets a function that also receives the warning for
-// each entity signal that the service drops. The service calls it with its
-// lock held and not after the service is closed.
-func WithDroppedSignalReporter(report func(message string)) ServerOption {
-	return func(s *Server) { s.reportDroppedSignal = report }
+// WithWarningReporter sets a function that also receives each warning about
+// work that the service skips, such as a dropped entity signal or an
+// entity-started orchestration whose instance is already running. The service
+// calls it with its lock held and not after the service is closed.
+func WithWarningReporter(report func(message string)) ServerOption {
+	return func(s *Server) { s.reportWarning = report }
 }
 
 // newEntityWorkItem returns a work item for an entity with no operations.
@@ -420,17 +425,24 @@ func (s *Server) CompleteEntityTask(_ context.Context, result *protos.EntityBatc
 	if failure := oversizedCompletionFailure(errorTypeEntityResultTooLarge, "entity batch result", result); failure != nil {
 		// Fail the batch rather than store a result over the receive limit.
 		batchFailure = failure
-		for _, event := range lease.events {
-			if signal := event.GetEntityOperationSignaled(); signal != nil {
-				s.reportDroppedSignalLocked(signal, fmt.Sprintf("operation %q on entity %q: %s",
-					signal.GetOperation(), e.id, failure.GetErrorMessage()))
-			}
-		}
 	}
 	if batchFailure != nil {
-		// The batch had no effect. Fail its calls rather than retrying the batch
-		// so that a persistent failure can't loop forever in a test.
+		// The batch had no effect. Fail its calls and drop its signals rather
+		// than retrying the batch so that a persistent failure can't loop
+		// forever in a test. Only the first dropped signal's warning carries
+		// the batch error, which can be long; the others refer to it.
+		firstDropped := ""
 		for _, event := range lease.events {
+			if signal := event.GetEntityOperationSignaled(); signal != nil {
+				if firstDropped == "" {
+					firstDropped = signal.GetRequestId()
+					s.reportDroppedSignalLocked(signal, fmt.Sprintf("operation %q on entity %q: %s",
+						signal.GetOperation(), e.id, batchFailure.GetErrorMessage()))
+				} else {
+					s.reportDroppedSignalLocked(signal, fmt.Sprintf("operation %q on entity %q: same batch failure as dropped entity signal %s",
+						signal.GetOperation(), e.id, firstDropped))
+				}
+			}
 			if called := event.GetEntityOperationCalled(); called != nil {
 				s.respondToCallerLocked(called, &protos.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EntityOperationFailed{
 					EntityOperationFailed: &protos.EntityOperationFailedEvent{
@@ -490,6 +502,8 @@ func (s *Server) CompleteEntityTask(_ context.Context, result *protos.EntityBatc
 				id = newID()
 			}
 			if existing, ok := s.instances[id]; ok && !isTerminal(existing.status) {
+				s.warnLocked(fmt.Sprintf("in-memory durable task service skipped orchestration %q started by entity %q: instance %q is already %s",
+					start.GetName(), e.id, id, existing.status))
 				continue
 			}
 			s.newInstanceLocked(id, start.GetName(), start.GetVersion(), start.GetInput(), start.GetTags(),

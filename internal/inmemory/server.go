@@ -53,7 +53,7 @@ type Server struct {
 	healthPingInterval     time.Duration
 	maxEntityWorkItemBytes int
 	logger                 api.Logger
-	reportDroppedSignal    func(message string)
+	reportWarning          func(message string)
 
 	mu           sync.Mutex
 	instances    map[string]*instance
@@ -133,9 +133,13 @@ type activityLease struct {
 type ServerOption func(*Server)
 
 // WithLogger sets the logger the service uses to report messages that it
-// drops. By default, the service discards log output.
+// drops. By default, or if logger is nil, the service discards log output.
 func WithLogger(logger api.Logger) ServerOption {
-	return func(s *Server) { s.logger = logger }
+	return func(s *Server) {
+		if logger != nil {
+			s.logger = logger
+		}
+	}
 }
 
 // NewServer creates an empty in-memory service.
