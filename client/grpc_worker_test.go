@@ -648,31 +648,95 @@ func TestWorkItemFiltersToProtoOmitsFiltersWithUnrestrictedKind(t *testing.T) {
 	require.Equal(t, helpers.RejectAllWorkItemFilterName, wire.Entities[0].Name)
 }
 
-// A wildcard handler of any kind turns automatic filters off, so the worker
-// neither sends filters nor rejects work locally. See issue #219.
-func TestAutoWorkItemFiltersTurnOffForWildcardRegistration(t *testing.T) {
+// With automatic filters, a wildcard handler leaves only its own kind
+// unrestricted. No filters are sent, because DTS can't express that, and the
+// other kinds keep their derived filters locally. See issue #219.
+func TestAutoWorkItemFiltersLeaveWildcardKindUnrestricted(t *testing.T) {
+	noopOrchestrator := func(*task.OrchestrationContext) (any, error) { return nil, nil }
+	noopActivity := func(task.ActivityContext) (any, error) { return nil, nil }
+	noopEntity := func(*task.EntityContext) (any, error) { return nil, nil }
 	for kind, register := range map[string]func(*task.TaskRegistry) error{
-		"orchestrator": func(r *task.TaskRegistry) error {
-			return r.AddOrchestratorN("*", func(*task.OrchestrationContext) (any, error) { return nil, nil })
-		},
-		"activity": func(r *task.TaskRegistry) error {
-			return r.AddActivityN("*", func(task.ActivityContext) (any, error) { return nil, nil })
-		},
-		"entity": func(r *task.TaskRegistry) error {
-			return r.AddEntityN("*", func(*task.EntityContext) (any, error) { return nil, nil })
-		},
+		"orchestrator": func(r *task.TaskRegistry) error { return r.AddOrchestratorN("*", noopOrchestrator) },
+		"activity":     func(r *task.TaskRegistry) error { return r.AddActivityN("*", noopActivity) },
+		"entity":       func(r *task.TaskRegistry) error { return r.AddEntityN("*", noopEntity) },
 	} {
 		registry := task.NewTaskRegistry()
-		require.NoError(t, registry.AddActivityN("named", func(task.ActivityContext) (any, error) { return nil, nil }))
+		require.NoError(t, registry.AddOrchestratorN("mine", noopOrchestrator))
+		require.NoError(t, registry.AddActivityN("mine", noopActivity))
+		require.NoError(t, registry.AddEntityN("mine", noopEntity))
 		require.NoError(t, register(registry))
-		worker := newFakeWorkerWithRegistry(t, &fakeSchedulerClient{}, registry, WithAutoWorkItemFilters())
-		require.Nil(t, worker.options.workItemFilters, kind)
+		filters := newFakeWorkerWithRegistry(t, &fakeSchedulerClient{}, registry, WithAutoWorkItemFilters()).options.workItemFilters
+		require.Nil(t, workItemFiltersToProto(filters), kind)
+		require.True(t, matchesWorkItemFilters(filters, true, "mine", ""), kind)
+		require.True(t, matchesWorkItemFilters(filters, false, "mine", ""), kind)
+		require.True(t, matchesEntityWorkItemFilters(filters, "mine"), kind)
+		require.Equal(t, kind == "orchestrator", matchesWorkItemFilters(filters, true, "other", ""), kind)
+		require.Equal(t, kind == "activity", matchesWorkItemFilters(filters, false, "other", ""), kind)
+		require.Equal(t, kind == "entity", matchesEntityWorkItemFilters(filters, "other"), kind)
+	}
+}
+
+// A wildcard orchestrator must not cost the activity kind its routing: an
+// activity this worker doesn't register is abandoned for another worker, not
+// failed as not found.
+func TestAutoWorkItemFiltersWildcardKeepsOtherKindRouting(t *testing.T) {
+	registry := task.NewTaskRegistry()
+	require.NoError(t, registry.AddOrchestratorN("*", func(*task.OrchestrationContext) (any, error) { return nil, nil }))
+	require.NoError(t, registry.AddActivityN("Mine", func(task.ActivityContext) (any, error) { return nil, nil }))
+	outcome, wire := runSingleWorkItem(t, registry, &protos.WorkItem{
+		Request: &protos.WorkItem_ActivityRequest{ActivityRequest: &protos.ActivityRequest{
+			Name:                  "Other",
+			TaskId:                1,
+			OrchestrationInstance: &protos.OrchestrationInstance{InstanceId: "instance"},
+		}},
+		CompletionToken: "activity-token",
+	}, WithAutoWorkItemFilters())
+	require.Nil(t, wire)
+	require.Equal(t, workItemOutcome{Abandoned: true}, outcome)
+}
+
+// Auto-filter validation covers only the kinds that automatic filters
+// restrict. A wildcard kind starts like an unfiltered worker under any version
+// policy, while a named-only kind keeps the strict-version check.
+func TestAutoWorkItemFiltersValidateOnlyRestrictedKinds(t *testing.T) {
+	noopOrchestrator := func(*task.OrchestrationContext) (any, error) { return nil, nil }
+	noopActivity := func(task.ActivityContext) (any, error) { return nil, nil }
+	newWorker := func(registry *task.TaskRegistry, options ...TaskHubGrpcWorkerOption) error {
+		_, err := newTaskHubGrpcWorker(
+			func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+				return &fakeSchedulerClient{}, nil, nil
+			},
+			registry, api.DefaultLogger(), options...)
+		return err
+	}
+	for name, versioning := range map[string]task.VersioningOptions{
+		"current or older": {Version: "2.0", MatchStrategy: task.VersionMatchCurrentOrOlder},
+		"strict":           {Version: "2.0", MatchStrategy: task.VersionMatchStrict},
+	} {
+		for kind, register := range map[string]func(*task.TaskRegistry){
+			"orchestrator": func(r *task.TaskRegistry) {
+				require.NoError(t, r.AddOrchestratorN("*", noopOrchestrator))
+				require.NoError(t, r.AddOrchestratorNVersion("named", "1.0", noopOrchestrator))
+			},
+			"activity": func(r *task.TaskRegistry) {
+				require.NoError(t, r.AddActivityN("*", noopActivity))
+				require.NoError(t, r.AddActivityNVersion("named", "1.0", noopActivity))
+			},
+		} {
+			registry := task.NewTaskRegistry()
+			register(registry)
+			policy := WithTaskVersioning(versioning)
+			require.NoError(t, newWorker(registry, policy), "%s %s unfiltered", name, kind)
+			require.NoError(t, newWorker(registry, policy, WithAutoWorkItemFilters()), "%s %s auto", name, kind)
+		}
 	}
 
 	registry := task.NewTaskRegistry()
-	require.NoError(t, registry.AddActivityN("named", func(task.ActivityContext) (any, error) { return nil, nil }))
-	worker := newFakeWorkerWithRegistry(t, &fakeSchedulerClient{}, registry, WithAutoWorkItemFilters())
-	require.NotNil(t, worker.options.workItemFilters, "named registrations still derive filters")
+	require.NoError(t, registry.AddOrchestratorN("*", noopOrchestrator))
+	require.NoError(t, registry.AddActivityNVersion("named", "1.0", noopActivity))
+	require.ErrorContains(t, newWorker(registry, WithAutoWorkItemFilters(), WithTaskVersioning(task.VersioningOptions{
+		Version: "2.0", MatchStrategy: task.VersionMatchStrict,
+	})), `activity "named" has no registration for strict worker version "2.0"`)
 }
 
 // workItemOutcome summarizes how a worker settled one work item.
@@ -805,6 +869,39 @@ func TestAutoWorkItemFiltersWithWildcardSettleLikeUnfilteredWorker(t *testing.T)
 	}
 }
 
+// filterAbandonWaits replaces the worker's wait seam. It counts waits of the
+// filter abandon delay that happen before any abandon RPC, so a test detects
+// an abandon that skips the delay without depending on wall-clock time.
+func filterAbandonWaits(client *fakeSchedulerClient, delay time.Duration, waits *atomic.Int32) TaskHubGrpcWorkerOption {
+	return func(options *taskHubGrpcWorkerOptions) error {
+		options.reconnectBaseDelay = delay
+		options.waitFn = func(ctx context.Context, d time.Duration) error {
+			client.mu.Lock()
+			abandons := client.orchestrationAbandons + client.activityAbandons + client.entityAbandonAttempts
+			client.mu.Unlock()
+			if d == delay && abandons == 0 {
+				waits.Add(1)
+			}
+			return ctx.Err()
+		}
+		return nil
+	}
+}
+
+// startFakeWorker starts worker and registers a bounded shutdown before the
+// caller asserts, so a failing assertion can't leak a running worker.
+func startFakeWorker(t *testing.T, worker *TaskHubGrpcWorker) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, worker.Start(ctx))
+	t.Cleanup(func() {
+		cancel()
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelShutdown()
+		require.NoError(t, worker.Shutdown(shutdownCtx))
+	})
+}
+
 // Explicit filters that leave a kind unrestricted send no filters, so the
 // unrestricted kind is delivered, and a mismatch of a restricted kind is
 // abandoned after reconnectBaseDelay so another worker can take it.
@@ -812,11 +909,12 @@ func TestTaskHubGrpcWorkerExplicitFiltersWithUnrestrictedKind(t *testing.T) {
 	const delay = 300 * time.Millisecond
 	stream := newFakeWorkItemStream(2)
 	client := &fakeSchedulerClient{stream: stream}
+	var waits atomic.Int32
 	worker := newFakeWorker(t, client,
-		WithWorkerReconnectBackoff(delay, delay),
 		WithWorkItemFilters(&WorkItemFilters{
 			Orchestrations: []WorkItemFilter{{Name: "allowed"}},
-		}))
+		}),
+		filterAbandonWaits(client, delay, &waits))
 	var orchestrations atomic.Int32
 	worker.executor = &recordingExecutor{
 		executeOrchestrator: func(context.Context, api.InstanceID, []*protos.HistoryEvent, []*protos.HistoryEvent) (*task.ExecutionResults, error) {
@@ -845,21 +943,18 @@ func TestTaskHubGrpcWorkerExplicitFiltersWithUnrestrictedKind(t *testing.T) {
 		CompletionToken: "activity-token",
 	}}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	started := time.Now()
-	require.NoError(t, worker.Start(ctx))
+	startFakeWorker(t, worker)
 	require.Eventually(t, func() bool {
 		client.mu.Lock()
 		defer client.mu.Unlock()
 		return client.orchestrationAbandons == 1 && len(client.activityCompletions) == 1
 	}, 5*time.Second, time.Millisecond)
-	require.GreaterOrEqual(t, time.Since(started), delay)
-	require.Zero(t, orchestrations.Load())
 	client.mu.Lock()
-	require.Nil(t, client.request.WorkItemFilters)
+	wire := client.request.GetWorkItemFilters()
 	client.mu.Unlock()
-	cancel()
-	require.NoError(t, worker.Shutdown(context.Background()))
+	require.Nil(t, wire)
+	require.EqualValues(t, 1, waits.Load(), "the mismatch must wait reconnectBaseDelay before it is abandoned")
+	require.Zero(t, orchestrations.Load())
 }
 
 // Because a worker with an unrestricted kind sends no filters, a backend can
@@ -869,9 +964,10 @@ func TestTaskHubGrpcWorkerDelaysAbandoningFilteredEntity(t *testing.T) {
 	const delay = 300 * time.Millisecond
 	stream := newFakeWorkItemStream(1)
 	client := &fakeSchedulerClient{stream: stream}
+	var waits atomic.Int32
 	worker := newFakeWorker(t, client,
-		WithWorkerReconnectBackoff(delay, delay),
-		WithWorkItemFilters(&WorkItemFilters{Entities: []string{"counter"}}))
+		WithWorkItemFilters(&WorkItemFilters{Entities: []string{"counter"}}),
+		filterAbandonWaits(client, delay, &waits))
 	stream.results <- fakeWorkItemResult{item: &protos.WorkItem{
 		Request: &protos.WorkItem_EntityRequestV2{EntityRequestV2: &protos.EntityRequest{
 			InstanceId: "@other@key",
@@ -879,17 +975,13 @@ func TestTaskHubGrpcWorkerDelaysAbandoningFilteredEntity(t *testing.T) {
 		CompletionToken: "entity-token",
 	}}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	started := time.Now()
-	require.NoError(t, worker.Start(ctx))
+	startFakeWorker(t, worker)
 	require.Eventually(t, func() bool {
 		client.mu.Lock()
 		defer client.mu.Unlock()
 		return client.entityAbandonAttempts == 1
 	}, 5*time.Second, time.Millisecond)
-	require.GreaterOrEqual(t, time.Since(started), delay)
-	cancel()
-	require.NoError(t, worker.Shutdown(context.Background()))
+	require.EqualValues(t, 1, waits.Load(), "the mismatch must wait reconnectBaseDelay before it is abandoned")
 }
 
 func TestStrictAutoFiltersPreserveAllowedUnversionedOrchestrator(t *testing.T) {
@@ -1052,20 +1144,6 @@ func TestExplicitWorkItemFiltersValidateRegisteredNames(t *testing.T) {
 		registry.Snapshot(),
 	)
 	require.ErrorContains(t, err, "not registered")
-}
-
-func TestStrictAutoFiltersValidateNamedRegistrationsWithWildcard(t *testing.T) {
-	registry := task.NewTaskRegistry()
-	require.NoError(t, registry.AddOrchestratorNVersion("known", "v1", func(*task.OrchestrationContext) (any, error) {
-		return nil, nil
-	}))
-	require.NoError(t, registry.AddOrchestratorN("*", func(*task.OrchestrationContext) (any, error) {
-		return nil, nil
-	}))
-	require.Error(t, validateAutoFilters(registry.Snapshot(), &task.VersioningOptions{
-		Version:       "v2",
-		MatchStrategy: task.VersionMatchStrict,
-	}))
 }
 
 func TestTaskHubGrpcWorkerAdvertisesExplicitCapabilitiesAndFilters(t *testing.T) {

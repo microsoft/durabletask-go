@@ -69,16 +69,3 @@ func TestCurrentOrOlderAutoFiltersBoundRegisteredVersions(t *testing.T) {
 		})
 	}
 }
-
-func TestCurrentOrOlderAutoFiltersRejectWildcardRegistrations(t *testing.T) {
-	for _, snapshot := range []task.TaskRegistrySnapshot{
-		{Orchestrators: []task.TaskRegistration{{Name: "*"}}},
-		{Activities: []task.TaskRegistration{{Name: "*", Version: "1.0"}}},
-	} {
-		err := validateAutoFilters(snapshot, &task.VersioningOptions{
-			Version: "2.0", MatchStrategy: task.VersionMatchCurrentOrOlder,
-		})
-		require.ErrorContains(t, err, "require named registrations")
-		require.NoError(t, validateAutoFilters(snapshot, nil))
-	}
-}

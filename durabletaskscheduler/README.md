@@ -432,17 +432,16 @@ advertises the current worker version and a compatible configured default versio
 which it can resolve through fallback.
 Register every older version that the worker should receive; unversioned
 fallback does not advertise an open range.
-Wildcard handlers require explicit filters with this strategy. Service-side
-filters can leave a task pending indefinitely when no worker advertises it,
-whereas unfiltered delivery produces a deterministic task-not-found failure.
 Auto-generated filters reject task kinds with no registrations and validate
 that strict worker versions can resolve every advertised logical name.
-A wildcard (`"*"`) orchestrator, activity or entity turns automatic filters off:
-the worker sends no filters and handles every work item like an unfiltered
-worker, including its version policy. Don't combine a wildcard handler with
-automatic filters if you rely on filters to route versions between workers.
-Explicit filters that leave any kind unrestricted (a nil list) are also not sent
-to DTS. The worker then abandons nonmatching work items after a short delay so
+A wildcard (`"*"`) orchestrator, activity or entity leaves its kind
+unrestricted: the worker handles every work item of that kind like an
+unfiltered worker, including its version policy, and skips the strict-version
+check for that kind. Don't combine a wildcard handler with automatic filters if
+you rely on filters to route versions of that kind between workers.
+DTS can't leave one kind unrestricted, so filters with any unrestricted kind,
+automatic or explicit (a nil list), are not sent. The worker applies them
+locally instead and abandons nonmatching work items after a short delay so
 another worker can take them.
 Capability advertisement is explicit: history streaming is enabled by default,
 while scheduled tasks use `durabletaskscheduler.WithScheduledTasks()`. Streamed

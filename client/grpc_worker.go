@@ -505,12 +505,15 @@ func WithWorkItemFilters(filters *WorkItemFilters) TaskHubGrpcWorkerOption {
 // WithAutoWorkItemFilters derives task-name and task-version filters from the registry.
 // Explicit [WithWorkItemFilters] configuration takes precedence.
 //
-// If the registry has a wildcard ("*") orchestrator, activity or entity, the
-// worker uses no work-item filters at all. It receives every work item and
+// If the registry has a wildcard ("*") orchestrator, activity or entity, that
+// kind is unrestricted: the worker accepts every work item of that kind and
 // handles it exactly like a worker without filters, including the configured
-// version policy. Mixed-version deployments that rely on filters to route
-// versions to the right worker shouldn't combine a wildcard handler with
-// automatic filters; use [WithWorkItemFilters] instead.
+// version policy. Because DTS can't leave one kind unrestricted, the worker
+// then sends no filters to the service and applies the other kinds' filters
+// locally, abandoning mismatches after a short delay. Mixed-version
+// deployments that rely on filters to route versions of the wildcard kind
+// shouldn't combine a wildcard handler with automatic filters; use
+// [WithWorkItemFilters] instead.
 func WithAutoWorkItemFilters() TaskHubGrpcWorkerOption {
 	return func(options *taskHubGrpcWorkerOptions) error {
 		options.autoWorkItemFilters = true
@@ -834,8 +837,6 @@ func newTaskHubGrpcWorker(
 		if err := validateAutoFilters(snapshot, options.versioning); err != nil {
 			return nil, err
 		}
-	}
-	if options.autoWorkItemFilters && !options.workItemFiltersConfigured && !hasWildcardRegistration(snapshot) {
 		options.workItemFilters = workItemFiltersFromRegistry(
 			snapshot,
 			options.versioning,
@@ -879,14 +880,10 @@ func (options taskHubGrpcWorkerOptions) executorOptions() []task.TaskExecutorOpt
 	return executorOptions
 }
 
-// hasWildcardRegistration reports whether any kind has a "*" handler. Such a
-// worker accepts every name of that kind, which DTS filters can't express for
-// one kind alone (issue #219), so automatic filters are turned off.
-func hasWildcardRegistration(snapshot task.TaskRegistrySnapshot) bool {
-	isWildcard := func(registration task.TaskRegistration) bool { return registration.Name == "*" }
-	return slices.ContainsFunc(snapshot.Orchestrators, isWildcard) ||
-		slices.ContainsFunc(snapshot.Activities, isWildcard) ||
-		slices.Contains(snapshot.Entities, "*")
+func hasWildcardTask(registrations []task.TaskRegistration) bool {
+	return slices.ContainsFunc(registrations, func(registration task.TaskRegistration) bool {
+		return registration.Name == "*"
+	})
 }
 
 func workItemFiltersFromRegistry(
@@ -914,28 +911,23 @@ func workItemFiltersFromRegistry(
 	}
 }
 
+// validateAutoFilters checks the registrations that automatic filters
+// restrict. A kind with a wildcard registration is left unrestricted and
+// handled like an unfiltered worker, so it isn't checked.
 func validateAutoFilters(
 	snapshot task.TaskRegistrySnapshot,
 	versioning *task.VersioningOptions,
 ) error {
-	if versioning == nil {
+	if versioning == nil || versioning.MatchStrategy != task.VersionMatchStrict {
 		return nil
 	}
-	if versioning.MatchStrategy == task.VersionMatchCurrentOrOlder {
-		for _, registrations := range [][]task.TaskRegistration{snapshot.Orchestrators, snapshot.Activities} {
-			for _, registration := range registrations {
-				if registration.Name == "*" {
-					return fmt.Errorf("automatic current-or-older filters require named registrations; configure explicit work-item filters for wildcard handlers")
-				}
-			}
+	if !hasWildcardTask(snapshot.Orchestrators) {
+		if err := validateStrictRegistrations("orchestrator", snapshot.Orchestrators, versioning.Version); err != nil {
+			return err
 		}
-		return nil
 	}
-	if versioning.MatchStrategy != task.VersionMatchStrict {
+	if hasWildcardTask(snapshot.Activities) {
 		return nil
-	}
-	if err := validateStrictRegistrations("orchestrator", snapshot.Orchestrators, versioning.Version); err != nil {
-		return err
 	}
 	return validateStrictRegistrations("activity", snapshot.Activities, versioning.Version)
 }
