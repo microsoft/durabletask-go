@@ -62,8 +62,12 @@ orchestration histories are retained, not purged on recreation.
 
 A page whose exports keep failing commits without a checkpoint and with the
 collected failures, which implicitly moves the job to `Failed` and leaves the
-cursor on the failing page so a fix can resume from it. That implicit failure
-goes through the same lifecycle transition as an explicit `MarkAsFailed`.
+cursor on the failing page, so `Describe` shows where the job stopped. That
+implicit failure goes through the same lifecycle transition as an explicit
+`MarkAsFailed`. Recreating the failed job does not resume from that cursor: as
+in .NET, `Create` resets the checkpoint and the new run starts again from the
+beginning of its window. Re-exported instances overwrite their deterministic
+blob names.
 
 The entity's `Delete` atomically captures its current orchestration ID, clears
 the state, and returns that ID as a string (an empty string if the job is absent).
@@ -75,6 +79,13 @@ failure is reported without attempting cleanup.
 Deleting an absent job is a no-op. A separate `Delete` that executes after
 recreation legitimately removes the new generation. If cleanup fails, the
 removed entity state stays deleted.
+
+`Delete` also removes a job whose stored state can no longer be decoded. It
+cleans up the orchestration only if that state still holds a run token and the
+generation-specific orchestration ID derived from this job's ID and that token.
+Any other ID might belong to an unrelated orchestration, so it is left alone.
+`ListJobs` reports such jobs in `UnreadableJobs` instead of failing
+the page; `GetJob` still returns the decoding error.
 
 ### Run fencing
 
@@ -250,11 +261,20 @@ client reconstructs the typed error across the orchestration boundary and
 - **List visibility lag.** The service's instance-ID index can lag orchestration
   completion. A batch job whose first page is empty legitimately completes with
   nothing exported, so schedule a job after the window's instances are listable.
-- **Retry semantics.** A per-instance export is attempted up to three times
-  (retry delays 15s, then 30s) for transient failures such as a storage write
-  error. Conditions retrying cannot fix, such as a missing or non-terminal
-  instance, are collected immediately. A page whose instances still fail is
-  attempted three times in total, waiting 1 minute before the second attempt and
+- **Retry semantics.** Listing a page and each per-instance export are
+  attempted up to three times (retry delays 15s, then 30s) for transient
+  failures such as a backend read or storage write error. An instance that was
+  purged, or restarted and is no longer terminal, after it was listed has
+  nothing left to export: it is skipped with a warning log and counted as
+  scanned but not exported, and the cursor moves past it. A job does not
+  revisit instance IDs behind its cursor, so if a restarted instance completes
+  again later, its new execution is not exported. This also applies to an
+  instance restarted just after it was exported; continuous export does not
+  cover instance IDs reused behind the cursor. The .NET SDK instead fails the
+  page for such an instance. If an export still fails after its retries, the
+  page is retried up to three attempts in total. Each retry exports only the
+  instances that failed, and exported or skipped instances keep their outcome.
+  The page waits 1 minute before the second attempt and
   2 minutes before the third; the third attempt fails the page instead of
   waiting again.
 - **Delete cleanup is separate** from entity deletion and targets only the

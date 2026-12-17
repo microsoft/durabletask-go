@@ -12,6 +12,11 @@ import (
 // exportJobEntity implements the ExportJob system entity. It owns the job's
 // lifecycle, configuration, checkpoint cursor, and progress counters.
 func exportJobEntity(ctx *task.EntityContext) (any, error) {
+	// Delete runs before the state is decoded so that a job whose state can no
+	// longer be read can still be removed.
+	if strings.EqualFold(ctx.Operation, deleteOperation) {
+		return deleteExportJob(ctx), nil
+	}
 	var state ExportJobState
 	if rawState, ok := ctx.GetRawState(); ok && rawState != "" {
 		if err := json.Unmarshal([]byte(rawState), &state); err != nil {
@@ -28,10 +33,6 @@ func exportJobEntity(ctx *task.EntityContext) (any, error) {
 			return nil, nil
 		}
 		return state, nil
-	case strings.EqualFold(ctx.Operation, deleteOperation):
-		instanceID := state.OrchestratorInstanceID
-		ctx.DeleteState()
-		return instanceID, nil
 	case strings.EqualFold(ctx.Operation, createOperation):
 		if !ctx.HasInput() {
 			return nil, &ValidationError{JobID: jobID, Message: "export job creation options are required"}
@@ -117,6 +118,58 @@ func exportJobEntity(ctx *task.EntityContext) (any, error) {
 	}
 	ctx.SetRawState(string(payload))
 	return nil, nil
+}
+
+// deleteExportJob clears the job's state and returns the orchestration ID of
+// the generation it removed, which the client then terminates and purges.
+//
+// State that fails to decode is still deleted, but its orchestration ID is
+// returned only when it is the generation-specific ID this job would have
+// reserved for the recovered run token. Otherwise the ID cannot be shown to
+// belong to this job, and cleanup could destroy an unrelated orchestration.
+func deleteExportJob(ctx *task.EntityContext) string {
+	rawState, ok := ctx.GetRawState()
+	if !ok || rawState == "" {
+		ctx.DeleteState()
+		return ""
+	}
+	var state ExportJobState
+	decodeErr := json.Unmarshal([]byte(rawState), &state)
+	ctx.DeleteState()
+	if decodeErr == nil {
+		return state.OrchestratorInstanceID
+	}
+
+	var captured struct {
+		OrchestratorInstanceID string `json:"OrchestratorInstanceId"`
+		RunToken               string `json:"RunToken"`
+	}
+	if err := json.Unmarshal([]byte(rawState), &captured); err == nil &&
+		isRunToken(captured.RunToken) &&
+		captured.OrchestratorInstanceID == OrchestratorInstanceIDPrefix+ctx.ID.Key+"-"+captured.RunToken {
+		ctx.Logger().Warn("deleted an export job whose state cannot be read",
+			"jobId", ctx.ID.Key, "error", decodeErr)
+		return captured.OrchestratorInstanceID
+	}
+	ctx.Logger().Warn("deleted an export job whose state cannot be read; its orchestration is not cleaned up",
+		"jobId", ctx.ID.Key, "error", decodeErr)
+	return ""
+}
+
+// isRunToken reports whether token has the exact format [newRunToken] mints:
+// 32 lowercase hexadecimal characters. Job IDs may contain hyphens, so without
+// this check a corrupt token such as "west-<token>" on job "sales" would match
+// the orchestration ID of job "sales-west".
+func isRunToken(token string) bool {
+	if len(token) != 32 {
+		return false
+	}
+	for _, r := range token {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // newRunToken mints the fencing token of a new job generation.

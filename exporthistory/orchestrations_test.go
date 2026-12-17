@@ -642,6 +642,126 @@ func TestExportJobOrchestratorContinuousIdles(t *testing.T) {
 	assert.Equal(t, ListTerminalInstancesActivityName, driver.pendingTasks[0].GetTaskScheduled().GetName())
 }
 
+// TestExportJobOrchestratorRetriesAFailedList keeps one transient listing
+// failure from failing the job.
+func TestExportJobOrchestratorRetriesAFailedList(t *testing.T) {
+	driver := startExportOrchestrationDriver(t)
+	driver.turn()
+	driver.completeEntityCall(getOperation, activeJobState(t, ExportModeContinuous, ""))
+
+	driver.nextTurn()
+	driver.turn()
+	require.Len(t, driver.pendingTasks, 1)
+	driver.newEvents = append(driver.newEvents,
+		helpers.NewTaskFailedEvent(driver.pendingTasks[0].GetEventId(), &protos.TaskFailureDetails{
+			ErrorType:    "Contoso.Unavailable",
+			ErrorMessage: "backend unavailable",
+		}))
+
+	driver.nextTurn()
+	driver.turn()
+	assert.Nil(t, driver.completion, "a transient list failure must not end the job")
+	assert.Empty(t, driver.pendingEntities, "a transient list failure must not fail the job")
+	delays := driver.fireTimers()
+	require.Len(t, delays, 1)
+	assertDelay(t, exportActivityRetryPolicy().InitialRetryInterval, delays[0])
+
+	driver.nextTurn()
+	driver.turn()
+	require.Len(t, driver.pendingTasks, 1)
+	assert.Equal(t, ListTerminalInstancesActivityName, driver.pendingTasks[0].GetTaskScheduled().GetName())
+}
+
+// TestExportJobOrchestratorSkipsInstancesWithNothingToExport keeps an instance
+// purged or restarted after listing from failing the page.
+func TestExportJobOrchestratorSkipsInstancesWithNothingToExport(t *testing.T) {
+	driver := startExportOrchestrationDriver(t)
+	driver.turn()
+	driver.completeEntityCall(getOperation, activeJobState(t, ExportModeBatch, ""))
+
+	driver.nextTurn()
+	driver.turn()
+	driver.completeActivities(func(string, int) any {
+		return InstancePage{
+			InstanceIDs:    []string{"i1", "i2"},
+			NextCheckpoint: &ExportCheckpoint{LastInstanceKey: "cursor-1"},
+		}
+	})
+
+	driver.nextTurn()
+	driver.turn()
+	driver.completeActivities(func(_ string, index int) any {
+		if index == 0 {
+			return ExportResult{InstanceID: "i1", Success: true}
+		}
+		return ExportResult{InstanceID: "i2", Success: true, SkipReason: "instance i2 not found"}
+	})
+
+	driver.nextTurn()
+	driver.turn()
+	assert.Empty(t, driver.pendingTimers, "a skipped instance must not retry the page")
+	var commit CommitCheckpointRequest
+	driver.entityCallInput(commitCheckpointOperation, &commit)
+	assert.Empty(t, commit.Failures)
+	assert.Equal(t, int64(2), commit.ScannedInstances)
+	assert.Equal(t, int64(1), commit.ExportedInstances)
+	require.NotNil(t, commit.Checkpoint)
+	assert.Equal(t, "cursor-1", commit.Checkpoint.LastInstanceKey)
+}
+
+// TestExportJobOrchestratorKeepsExportsAcrossPageRetries covers an instance
+// exported on the first attempt and purged before the page retry. Only the
+// failed instance is retried, so the earlier export still counts.
+func TestExportJobOrchestratorKeepsExportsAcrossPageRetries(t *testing.T) {
+	driver := startExportOrchestrationDriver(t)
+	driver.turn()
+	driver.completeEntityCall(getOperation, activeJobState(t, ExportModeBatch, ""))
+
+	driver.nextTurn()
+	driver.turn()
+	driver.completeActivities(func(string, int) any {
+		return InstancePage{
+			InstanceIDs:    []string{"A", "B"},
+			NextCheckpoint: &ExportCheckpoint{LastInstanceKey: "cursor-1"},
+		}
+	})
+
+	driver.nextTurn()
+	driver.turn()
+	require.Len(t, driver.pendingTasks, 2)
+	driver.completeActivities(func(_ string, index int) any {
+		if index == 0 {
+			return ExportResult{InstanceID: "A", Success: true}
+		}
+		return ExportResult{InstanceID: "B", Success: false, Error: "upload rejected"}
+	})
+
+	driver.nextTurn()
+	driver.turn()
+	require.Len(t, driver.fireTimers(), 1)
+
+	// A is purged by now; the retry must not re-inspect it.
+	driver.nextTurn()
+	driver.turn()
+	require.Len(t, driver.pendingTasks, 1)
+	var request ExportRequest
+	driver.activityInput(ExportInstanceHistoryActivityName, &request)
+	assert.Equal(t, "B", request.InstanceID)
+	driver.completeActivities(func(string, int) any {
+		return ExportResult{InstanceID: "B", Success: true}
+	})
+
+	driver.nextTurn()
+	driver.turn()
+	var commit CommitCheckpointRequest
+	driver.entityCallInput(commitCheckpointOperation, &commit)
+	assert.Empty(t, commit.Failures)
+	assert.Equal(t, int64(2), commit.ScannedInstances)
+	assert.Equal(t, int64(2), commit.ExportedInstances)
+	require.NotNil(t, commit.Checkpoint)
+	assert.Equal(t, "cursor-1", commit.Checkpoint.LastInstanceKey)
+}
+
 // TestExportJobOrchestratorRetriesAndFailsBatch covers whole-page retry with
 // exponential backoff, the checkpoint-free commit that implicitly fails the job,
 // and the terminal error's failure detail.
@@ -664,13 +784,24 @@ func TestExportJobOrchestratorRetriesAndFailsBatch(t *testing.T) {
 	for attempt := 1; attempt <= maxBatchRetryAttempts; attempt++ {
 		driver.nextTurn()
 		driver.turn()
-		require.Len(t, driver.pendingTasks, 2, "attempt %d", attempt)
-		driver.completeActivities(func(_ string, index int) any {
-			if index == 0 {
-				return ExportResult{InstanceID: "i1", Success: true}
-			}
-			return ExportResult{InstanceID: "i2", Success: false, Error: "upload rejected"}
-		})
+		if attempt == 1 {
+			require.Len(t, driver.pendingTasks, 2, "attempt %d", attempt)
+			driver.completeActivities(func(_ string, index int) any {
+				if index == 0 {
+					return ExportResult{InstanceID: "i1", Success: true}
+				}
+				return ExportResult{InstanceID: "i2", Success: false, Error: "upload rejected"}
+			})
+		} else {
+			// Only the failing instance is retried.
+			require.Len(t, driver.pendingTasks, 1, "attempt %d", attempt)
+			var request ExportRequest
+			driver.activityInput(ExportInstanceHistoryActivityName, &request)
+			assert.Equal(t, "i2", request.InstanceID)
+			driver.completeActivities(func(string, int) any {
+				return ExportResult{InstanceID: "i2", Success: false, Error: "upload rejected"}
+			})
+		}
 		if attempt == maxBatchRetryAttempts {
 			break
 		}

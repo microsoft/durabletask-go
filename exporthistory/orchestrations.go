@@ -26,8 +26,8 @@ const (
 	continuousIdleDelay = time.Minute
 )
 
-// exportActivityRetryPolicy retries a single instance export before the page is
-// declared failed.
+// exportActivityRetryPolicy retries a page listing or a single instance export
+// before the job or page is declared failed.
 func exportActivityRetryPolicy() *task.RetryPolicy {
 	return &task.RetryPolicy{
 		MaxAttempts:          3,
@@ -162,10 +162,13 @@ func runExportJobOrchestration(ctx *task.OrchestrationContext, input ExportJobRu
 			listRequest.LastInstanceKey = current.Checkpoint.LastInstanceKey
 		}
 
+		// Listing is a read, so it is retried like an export: a continuous job
+		// lists every minute and must not fail on one transient backend error.
 		var page InstancePage
 		if err := ctx.CallActivity(
 			ListTerminalInstancesActivityName,
 			task.WithActivityInput(listRequest),
+			task.WithActivityRetryPolicy(exportActivityRetryPolicy()),
 		).Await(&page); err != nil {
 			return nil, err
 		}
@@ -244,6 +247,10 @@ type batchExportResult struct {
 	failures      []ExportFailure
 }
 
+// processBatchWithRetry exports a page, retrying only the instances that
+// failed. An instance that was exported or skipped keeps that outcome on later
+// attempts, so a purge between attempts cannot undo an export that already
+// happened, and the exported count covers every attempt.
 func processBatchWithRetry(
 	ctx *task.OrchestrationContext,
 	jobID string,
@@ -252,14 +259,20 @@ func processBatchWithRetry(
 ) (batchExportResult, error) {
 	logger := ctx.Logger()
 	backoff := minBatchRetryBackoff
+	pending := instanceIDs
+	succeeded := 0
 	for attempt := 1; ; attempt++ {
-		results, err := exportBatch(ctx, instanceIDs, config)
+		results, err := exportBatch(ctx, pending, config)
 		if err != nil {
 			return batchExportResult{}, err
 		}
 		failed := make([]ExportResult, 0, len(results))
-		succeeded := 0
 		for _, result := range results {
+			if result.Success && result.SkipReason != "" {
+				logger.Warn("export skipped an instance with nothing to export",
+					"jobId", jobID, "instanceId", result.InstanceID, "reason", result.SkipReason)
+				continue
+			}
 			if result.Success {
 				succeeded++
 				continue
@@ -272,7 +285,7 @@ func processBatchWithRetry(
 			return batchExportResult{exportedCount: succeeded}, nil
 		}
 		logger.Warn("export batch failed",
-			"jobId", jobID, "attempt", attempt, "failures", len(failed), "instances", len(instanceIDs))
+			"jobId", jobID, "attempt", attempt, "failures", len(failed), "instances", len(pending))
 		if attempt == maxBatchRetryAttempts {
 			failures := make([]ExportFailure, 0, len(failed))
 			for _, result := range failed {
@@ -293,6 +306,10 @@ func processBatchWithRetry(
 			return batchExportResult{}, err
 		}
 		backoff *= 2
+		pending = make([]string, 0, len(failed))
+		for _, result := range failed {
+			pending = append(pending, result.InstanceID)
+		}
 	}
 }
 

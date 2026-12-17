@@ -566,6 +566,26 @@ func TestListJobs(t *testing.T) {
 		require.ErrorIs(t, err, ErrValidation)
 	})
 
+	t.Run("reports an unreadable job without failing the page", func(t *testing.T) {
+		hub := newFakeBackend()
+		hub.queryPages = pages(t)
+		hub.queryPages.Entities = append(hub.queryPages.Entities, &api.EntityMetadata{
+			InstanceID:      EntityID("job-4"),
+			StateIncluded:   true,
+			HasState:        true,
+			SerializedState: "not json",
+		})
+		client := newTestClient(t, hub, ClientOptions{ContainerName: "container"})
+		result, err := client.ListJobs(context.Background(), ExportJobQuery{})
+		require.NoError(t, err)
+		require.Len(t, result.Jobs, 2)
+		require.Len(t, result.UnreadableJobs, 1)
+		assert.Equal(t, "job-4", result.UnreadableJobs[0].JobID)
+		require.Error(t, result.UnreadableJobs[0].Err)
+		assert.Contains(t, result.UnreadableJobs[0].Err.Error(), "failed to deserialize export job state")
+		assert.Equal(t, "next", result.ContinuationToken)
+	})
+
 	t.Run("surfaces query errors", func(t *testing.T) {
 		failure := errors.New("query failed")
 		hub := newFakeBackend()

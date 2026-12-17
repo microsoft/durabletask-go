@@ -375,16 +375,17 @@ func TestExportInstanceHistoryActivity(t *testing.T) {
 		assert.Equal(t, 2, store.count())
 	})
 
-	t.Run("collects permanent per-instance failures without retrying", func(t *testing.T) {
+	t.Run("skips instances with nothing left to export", func(t *testing.T) {
 		source := newFakeSource()
 		source.addInstance("running", api.RUNTIME_STATUS_RUNNING, 1)
 		source.metadata["nil-metadata"] = nil
 		source.metadataErr["wrapped-missing"] = fmt.Errorf("lookup: %w", api.ErrInstanceNotFound)
-		runtime := newTestRuntime(source, newMemoryStore())
+		store := newMemoryStore()
+		runtime := newTestRuntime(source, store)
 
 		tests := []struct {
 			instanceID string
-			message    string
+			reason     string
 		}{
 			{"missing", "instance missing not found"},
 			{"nil-metadata", "instance nil-metadata not found"},
@@ -399,10 +400,12 @@ func TestExportInstanceHistoryActivity(t *testing.T) {
 			}))
 			require.NoError(t, err, test.instanceID)
 			exported := result.(ExportResult)
-			assert.False(t, exported.Success, test.instanceID)
+			assert.True(t, exported.Success, test.instanceID)
 			assert.Equal(t, test.instanceID, exported.InstanceID)
-			assert.Equal(t, test.message, exported.Error)
+			assert.Equal(t, test.reason, exported.SkipReason)
+			assert.Empty(t, exported.Error, test.instanceID)
 		}
+		assert.Zero(t, store.count())
 	})
 
 	// Transient failures must fail the activity so its retry policy applies;

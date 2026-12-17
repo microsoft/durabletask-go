@@ -369,8 +369,19 @@ type ExportJobQuery struct {
 
 // ExportJobQueryResult is one page of export jobs.
 type ExportJobQueryResult struct {
-	Jobs              []*ExportJobDescription
+	Jobs []*ExportJobDescription
+	// UnreadableJobs lists jobs on this page whose state could not be decoded.
+	// They are excluded from Jobs and ignore the query's status and
+	// creation-time filters; [JobClient.Delete] still removes them.
+	UnreadableJobs    []UnreadableExportJob
 	ContinuationToken string
+}
+
+// UnreadableExportJob identifies an export job whose stored state could not be
+// decoded.
+type UnreadableExportJob struct {
+	JobID string
+	Err   error
 }
 
 // CommitCheckpointRequest is the entity input that records a batch's progress.
@@ -464,9 +475,12 @@ type ExportResult struct {
 	InstanceID  string `json:"InstanceId"`
 	ExecutionID string `json:"ExecutionId,omitempty"`
 	Success     bool   `json:"Success"`
-	Error       string `json:"Error,omitempty"`
-	BlobPath    string `json:"BlobPath,omitempty"`
-	EventCount  int    `json:"EventCount,omitempty"`
+	// SkipReason is set on a successful result that exported nothing because
+	// the instance was purged or is no longer terminal since it was listed.
+	SkipReason string `json:"SkipReason,omitempty"`
+	Error      string `json:"Error,omitempty"`
+	BlobPath   string `json:"BlobPath,omitempty"`
+	EventCount int    `json:"EventCount,omitempty"`
 }
 
 // TerminalStatuses returns the orchestration runtime statuses an export job
