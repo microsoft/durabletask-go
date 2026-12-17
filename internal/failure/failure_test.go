@@ -298,18 +298,45 @@ func TestMalformedPropertiesHaveBoundedConversionCost(t *testing.T) {
 		collidingNested[key] = i
 		collidingTop[key] = i
 	}
-	for name, properties := range map[string]map[string]any{
-		"32 malformed 32 KiB strings":    {"values": repeated},
-		"256 colliding malformed keys":   {"values": collidingNested},
-		"1000000 empty lists":            {"values": make([][0]int, 1000000)},
-		"1000 lists of 1000 empty lists": {"values": nestedEmptyLists},
-		"1000000 empty maps":             {"values": make([]map[string]any, 1000000)},
-		"256 colliding top-level keys":   collidingTop,
+	// Long keys that differ only in malformed trailing bytes, so they all collide.
+	collidingLong := make(map[string]any, 512)
+	prefix := strings.Repeat("k", 32*1024-8)
+	for i := range 512 {
+		collidingLong[prefix+string([]byte{0xff, 0x80 + byte(i/64), 0x80 + byte(i%64)})] = i
+	}
+	secondary := errors.New("secondary")
+	joined := []error{errors.New("primary")}
+	for range 256 {
+		joined = append(joined, secondary)
+	}
+	secondaryProperties := map[string]any{"x": strings.Repeat("\xff", 10000)}
+	joinedProvider := api.ErrorPropertiesProviderFunc(func(err error) map[string]any {
+		if err == secondary { //nolint:errorlint // Only the branch itself, not the joined error that wraps it.
+			return secondaryProperties
+		}
+		return nil
+	})
+	toProto := func(properties map[string]any) func() *protos.TaskFailureDetails {
+		return func() *protos.TaskFailureDetails {
+			return failure.ToProto(&api.FailureDetails{ErrorType: "Bad", Properties: properties})
+		}
+	}
+	for name, convert := range map[string]func() *protos.TaskFailureDetails{
+		"32 malformed 32 KiB strings":    toProto(map[string]any{"values": repeated}),
+		"256 colliding malformed keys":   toProto(map[string]any{"values": collidingNested}),
+		"1000000 empty lists":            toProto(map[string]any{"values": make([][0]int, 1000000)}),
+		"1000 lists of 1000 empty lists": toProto(map[string]any{"values": nestedEmptyLists}),
+		"1000000 empty maps":             toProto(map[string]any{"values": make([]map[string]any, 1000000)}),
+		"256 colliding top-level keys":   toProto(collidingTop),
+		"512 colliding 32 KiB keys":      toProto(collidingLong),
+		"256 joined malformed branches": func() *protos.TaskFailureDetails {
+			return failure.FromError(errors.Join(joined...), joinedProvider)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var details *protos.TaskFailureDetails
 			allocated := allocatedBytes(func() {
-				details = failure.ToProto(&api.FailureDetails{ErrorType: "Bad", Properties: properties})
+				details = convert()
 			})
 			requireEncodable(t, details)
 			if _, ok := details.GetProperties()["go.propertiesTruncated"]; !ok {
@@ -368,6 +395,53 @@ func TestReplacedPropertyKeysNeverOverwriteValidKeys(t *testing.T) {
 			assertKept(t, details.GetProperties(), "field\uFFFD", "valid")
 		})
 	}
+	t.Run("valid key wins when the budget runs out between spellings", func(t *testing.T) {
+		// The middle key expands past the properties budget, so it can't fit on its own.
+		middle := "field" + strings.Repeat("\x81", 22000)
+		details := failure.ToProto(&api.FailureDetails{Properties: map[string]any{
+			"field\x80": "replaced", middle: true, "field\uFFFD": "valid",
+		}})
+		assertKept(t, details.GetProperties(), "field\uFFFD", "valid")
+
+		err := malformedError{properties: map[string]any{"field\x80": "replaced"}}
+		details = failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {
+			return map[string]any{middle: true, "field\uFFFD": "valid"}
+		}))
+		assertKept(t, details.GetProperties(), "field\uFFFD", "valid")
+	})
+	t.Run("valid key that does not fit still removes the replaced value", func(t *testing.T) {
+		filler := map[string]any{}
+		for i := range 3 {
+			filler[fmt.Sprintf("a-filler-%d", i)] = strings.Repeat("x", 20*1024)
+		}
+		filler["field\uFFFD"] = strings.Repeat("v", 20*1024)
+		err := malformedError{properties: map[string]any{"field\x80": "replaced"}}
+		details := failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {
+			return filler
+		}))
+		properties := details.GetProperties()
+		if value, ok := properties["field\uFFFD"]; ok && value.GetStringValue() == "replaced" {
+			t.Fatalf("valid key kept the replaced value: %v", value)
+		}
+		if !properties["go.propertiesTruncated"].GetBoolValue() {
+			t.Fatal("collision was not flagged")
+		}
+	})
+	t.Run("large malformed keys can still be overridden", func(t *testing.T) {
+		first := strings.Repeat("a", 24*1024) + "\xff"
+		second := strings.Repeat("b", 24*1024) + "\xff"
+		err := malformedError{properties: map[string]any{first: "old", second: "old"}}
+		details := failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {
+			return map[string]any{second: "new"}
+		}))
+		properties := details.GetProperties()
+		if got := properties[strings.Repeat("b", 24*1024)+"\uFFFD"].GetStringValue(); got != "new" {
+			t.Fatalf("override = %q", got)
+		}
+		if _, ok := properties["go.propertiesTruncated"]; ok {
+			t.Fatal("override of the same key was flagged")
+		}
+	})
 	t.Run("same malformed key from both providers", func(t *testing.T) {
 		err := malformedError{properties: map[string]any{"field\xff": "first"}}
 		details := failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {

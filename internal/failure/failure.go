@@ -32,9 +32,25 @@ type propertyBudget struct {
 	count     int
 	bytes     int
 	truncated bool
-	// replacedKeyBytes caps the work spent replacing invalid UTF-8 in top-level keys,
-	// including keys that are later dropped because they collide.
-	replacedKeyBytes int
+	// discarded counts work on properties that did not reach the output: keys that were
+	// dropped or skipped, and values replaced by the placeholder or left out. It is shared
+	// with joined branches so that one conversion does at most maxPropertiesBytes of such work.
+	discarded *int
+}
+
+func (budget *propertyBudget) sharedDiscarded() *int {
+	if budget.discarded == nil {
+		budget.discarded = new(int)
+	}
+	return budget.discarded
+}
+
+func (budget *propertyBudget) discard(n int) {
+	*budget.sharedDiscarded() += n
+}
+
+func (budget *propertyBudget) discardAllowance() int {
+	return maxPropertiesBytes - *budget.sharedDiscarded()
 }
 
 // replacedKeys maps each stored property key that was produced by replacing invalid UTF-8
@@ -209,19 +225,30 @@ func addAdditionalErrors(
 	budget *propertyBudget,
 	replaced replacedKeys,
 ) {
+	const key = "go.additionalErrors"
+	// The meter measures the list as it grows, so no further branches are converted once it
+	// can no longer fit. addProperties then replaces the oversized list with the placeholder.
+	meter := valueConverter{remaining: maxPropertyValueBytes - len(key)}
+	meter.charge(minValueBytes)
 	values := make([]any, 0, len(joined)-1)
 	for i, err := range joined {
 		if i == primary || err == nil {
 			continue
 		}
-		branchBudget := new(propertyBudget)
-		branch := fromError(err, provider, depth, branchBudget)
-		values = append(values, failureDetailsProperty(branch, 0))
+		branchBudget := &propertyBudget{discarded: budget.sharedDiscarded()}
+		branch := failureDetailsProperty(fromError(err, provider, depth, branchBudget), 0)
+		values = append(values, branch)
+		if meter.charge(minElementFramingBytes) {
+			meter.convert(branch, 1)
+		}
+		if meter.exhausted() {
+			break
+		}
 	}
 	if len(values) == 0 {
 		return
 	}
-	properties := map[string]any{"go.additionalErrors": values}
+	properties := map[string]any{key: values}
 	addProperties(details, properties, budget, replaced)
 }
 
@@ -241,19 +268,19 @@ func addProperties(
 	sort.Strings(keys)
 	truncated := false
 	for _, rawKey := range keys {
-		if len(rawKey) > maxPropertiesBytes {
-			// The key alone exceeds the property budget, so neither it nor any later key can fit.
+		if len(rawKey) > budget.discardAllowance() {
+			// Skipped without reading the key, so many oversized or colliding keys stay cheap.
 			truncated = true
-			break
+			continue
 		}
-		key := rawKey
-		if !utf8.ValidString(rawKey) {
-			if budget.replacedKeyBytes+len(rawKey) > maxPropertiesBytes {
+		key := replaceInvalidUTF8(rawKey)
+		if key != rawKey {
+			if _, ok := properties[key]; ok {
+				// The valid spelling in the same map wins.
+				budget.discard(len(rawKey))
 				truncated = true
 				continue
 			}
-			budget.replacedKeyBytes += len(rawKey)
-			key = replaceInvalidUTF8(rawKey)
 		}
 		oldValue, exists := details.GetProperties()[key]
 		if exists {
@@ -262,12 +289,19 @@ func addProperties(
 				oldRaw = key
 			}
 			if oldRaw != rawKey {
-				// Two spellings collided after replacement. The stored valid spelling, or the
-				// first replaced one, wins over a replaced spelling; a valid spelling always wins.
+				// Two spellings collided after replacement. A replaced spelling never overwrites
+				// a stored key. A valid spelling removes the value stored under a replaced one,
+				// even if its own value does not fit.
 				truncated = true
 				if key != rawKey {
+					budget.discard(len(rawKey))
 					continue
 				}
+				delete(details.Properties, key)
+				delete(replaced, key)
+				budget.count--
+				budget.bytes -= len(key) + proto.Size(oldValue)
+				exists = false
 			}
 		}
 		converter := valueConverter{remaining: maxPropertyValueBytes - len(key)}
@@ -280,6 +314,7 @@ func addProperties(
 			size = len(key) + proto.Size(value)
 		}
 		if converter.exhausted() || size > maxPropertyValueBytes {
+			budget.discard(converter.used)
 			value = structpb.NewStringValue("<property value truncated>")
 			size = len(key) + proto.Size(value)
 			truncated = true
@@ -292,10 +327,15 @@ func addProperties(
 		if exists {
 			countDelta = 0
 		}
-		if budget.count+countDelta > maxPropertyCount ||
-			budget.bytes-oldSize+size > maxPropertiesBytes {
+		if budget.count+countDelta > maxPropertyCount {
 			truncated = true
 			break
+		}
+		if budget.bytes-oldSize+size > maxPropertiesBytes {
+			// Skip a property that does not fit so that later, smaller ones are still kept.
+			budget.discard(len(rawKey) + converter.used)
+			truncated = true
+			continue
 		}
 		if details.Properties == nil {
 			details.Properties = make(map[string]*structpb.Value)
@@ -361,7 +401,9 @@ const (
 // too, which can only stop conversion early.
 type valueConverter struct {
 	remaining int
-	collided  bool
+	// used counts the bytes charged, which tracks the work done.
+	used     int
+	collided bool
 }
 
 func (c *valueConverter) exhausted() bool {
@@ -369,6 +411,7 @@ func (c *valueConverter) exhausted() bool {
 }
 
 func (c *valueConverter) charge(n int) bool {
+	c.used += n
 	c.remaining -= n
 	return !c.exhausted()
 }
