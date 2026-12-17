@@ -94,7 +94,11 @@ type options struct {
 // an entity-started orchestration. By default, or if logger is nil, the host
 // discards log output.
 func WithLogger(logger api.Logger) Option {
-	return func(o *options) { o.logger = logger }
+	return func(o *options) {
+		if logger != nil {
+			o.logger = logger
+		}
+	}
 }
 
 // WithWorkerOptions adds options for the host's worker, such as a data

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -547,6 +549,31 @@ func TestSkippedEntityStartedOrchestrationIsReportedInTestLog(t *testing.T) {
 	require.NoError(t, c.RaiseEvent(ctx, id, "Continue"))
 	_, err = c.WaitForOrchestrationCompletion(ctx, id)
 	require.NoError(t, err)
+}
+
+// TestNilLoggerDiscardsWorkerOutput runs itself in a subprocess, because the
+// worker's process-wide default logger writes to the stderr captured at startup.
+func TestNilLoggerDiscardsWorkerOutput(t *testing.T) {
+	const marker = "factory-error-marker"
+	if os.Getenv("DURABLETASKTEST_NIL_LOGGER_CHILD") == "1" {
+		recorder := &logRecorder{TB: t}
+		r := task.NewTaskRegistry()
+		require.NoError(t, r.AddEntityFactoryN("target", func(task.EntityFactoryContext) (task.EntityBatch, error) {
+			return task.EntityBatch{}, errors.New(marker)
+		}))
+		host := durabletasktest.New(recorder, r, durabletasktest.WithLogger(nil))
+		require.NoError(t, host.Client().SignalEntity(testContext(t), api.NewEntityID("target", "a"), "op"))
+		require.Eventually(t, func() bool { return strings.Contains(recorder.logs.String(), "dropped entity signal") },
+			10*time.Second, 10*time.Millisecond, "the dropped signal reaches the test log")
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNilLoggerDiscardsWorkerOutput$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "DURABLETASKTEST_NIL_LOGGER_CHILD=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	require.NoError(t, cmd.Run(), "child test failed:\n%s\n%s", stdout.String(), stderr.String())
+	assert.Empty(t, stderr.String(), "WithLogger(nil) discards worker output like the default")
 }
 
 func TestOversizedEntityBatchResultFailsCalls(t *testing.T) {
