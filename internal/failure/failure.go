@@ -230,7 +230,7 @@ func addAdditionalErrors(
 	// can no longer fit. addProperties then replaces the oversized list with the placeholder.
 	meter := valueConverter{remaining: maxPropertyValueBytes - len(key)}
 	meter.charge(minValueBytes)
-	values := make([]any, 0, len(joined)-1)
+	var values []any
 	for i, err := range joined {
 		if i == primary || err == nil {
 			continue
@@ -270,6 +270,8 @@ func addProperties(
 	for _, rawKey := range keys {
 		if len(rawKey) > budget.discardAllowance() {
 			// Skipped without reading the key, so many oversized or colliding keys stay cheap.
+			// This also skips a valid key that would have evicted a value stored under a replaced
+			// spelling, but only after a whole allowance of work was discarded; the drop is flagged.
 			truncated = true
 			continue
 		}
@@ -318,6 +320,11 @@ func addProperties(
 			value = structpb.NewStringValue("<property value truncated>")
 			size = len(key) + proto.Size(value)
 			truncated = true
+			if size > maxPropertyValueBytes {
+				// The key is too long for even the placeholder.
+				budget.discard(len(rawKey))
+				continue
+			}
 		}
 		oldSize := 0
 		if exists {
@@ -492,11 +499,13 @@ func (c *valueConverter) convert(value any, depth int) *structpb.Value {
 			if c.exhausted() || !c.charge(minFieldFramingBytes) {
 				return nil
 			}
-			if _, exists := fields[key]; exists {
-				// Distinct keys only collide after replacement. A valid spelling wins; otherwise
-				// the first replaced spelling in sorted order is kept.
-				c.collided = true
-				if key != rawKey {
+			if key != rawKey {
+				// Distinct keys only collide after replacement. The valid spelling wins, so its
+				// replaced spellings are skipped before their values are converted. Among
+				// replaced spellings, the first in sorted order is kept.
+				_, exists := fields[key]
+				if exists || reflected.MapIndex(reflect.ValueOf(key).Convert(reflected.Type().Key())).IsValid() {
+					c.collided = true
 					continue
 				}
 			}

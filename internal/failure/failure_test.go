@@ -442,6 +442,20 @@ func TestReplacedPropertyKeysNeverOverwriteValidKeys(t *testing.T) {
 			t.Fatal("override of the same key was flagged")
 		}
 	})
+	t.Run("nested valid spelling skips replaced value before converting it", func(t *testing.T) {
+		// Converted first, the replaced value would expand past the limit and replace the
+		// whole property with the placeholder.
+		details := failure.ToProto(&api.FailureDetails{Properties: map[string]any{
+			"nested": map[string]any{"field\x80": strings.Repeat("\xff", 20*1024), "field\uFFFD": "valid"},
+		}})
+		nested := details.GetProperties()["nested"].GetStructValue().GetFields()
+		if len(nested) != 1 || nested["field\uFFFD"].GetStringValue() != "valid" {
+			t.Fatalf("nested = %v", details.GetProperties()["nested"])
+		}
+		if !details.GetProperties()["go.propertiesTruncated"].GetBoolValue() {
+			t.Fatal("nested collision was not flagged")
+		}
+	})
 	t.Run("same malformed key from both providers", func(t *testing.T) {
 		err := malformedError{properties: map[string]any{"field\xff": "first"}}
 		details := failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {
@@ -455,4 +469,34 @@ func TestReplacedPropertyKeysNeverOverwriteValidKeys(t *testing.T) {
 			t.Fatalf("override of the same key was flagged: %v", properties)
 		}
 	})
+}
+
+func TestPropertiesThatDoNotFitAreSkipped(t *testing.T) {
+	details := failure.ToProto(&api.FailureDetails{Properties: map[string]any{
+		"a-first":  strings.Repeat("x", 30*1024),
+		"a-second": strings.Repeat("x", 30*1024),
+		"b-large":  strings.Repeat("x", 30*1024),
+		"c-small":  "kept",
+	}})
+	properties := details.GetProperties()
+	if _, ok := properties["b-large"]; ok {
+		t.Fatal("property over the remaining budget was kept")
+	}
+	if got := properties["c-small"].GetStringValue(); got != "kept" {
+		t.Fatalf("later smaller property was not kept: %v", properties["c-small"])
+	}
+	if !properties["go.propertiesTruncated"].GetBoolValue() {
+		t.Fatal("skipped properties were not flagged")
+	}
+}
+
+func TestKeyTooLongForPlaceholderIsDropped(t *testing.T) {
+	long := strings.Repeat("k", 32*1024)
+	properties := failure.ToProto(&api.FailureDetails{Properties: map[string]any{long: "value", "small": "kept"}}).GetProperties()
+	if _, ok := properties[long]; ok {
+		t.Fatal("property over the per-property limit was kept")
+	}
+	if properties["small"].GetStringValue() != "kept" || !properties["go.propertiesTruncated"].GetBoolValue() {
+		t.Fatalf("properties = %v", properties)
+	}
 }
