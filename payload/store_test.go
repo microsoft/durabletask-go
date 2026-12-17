@@ -106,6 +106,70 @@ func TestFileStoreRepairKeepsRenameFailureRetriable(t *testing.T) {
 	require.Equal(t, original, resolved)
 }
 
+func TestFileStoreReportsSyncFailures(t *testing.T) {
+	injected := errors.New("injected sync failure")
+	for _, test := range []struct {
+		name          string
+		reuse         bool
+		failFile      bool
+		failDirectory bool
+	}{
+		{name: "new file", failFile: true},
+		{name: "new directory entry", failDirectory: true},
+		{name: "reused file", reuse: true, failFile: true},
+		{name: "reused directory entry", reuse: true, failDirectory: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := NewFileStore(t.TempDir())
+			require.NoError(t, err)
+			payload := []byte("payload")
+			if test.reuse {
+				_, err := store.Store(context.Background(), payload)
+				require.NoError(t, err)
+			}
+			var fileSyncs, directorySyncs int
+			injectSyncs(t,
+				func(file *os.File) error {
+					fileSyncs++
+					if test.failFile {
+						return injected
+					}
+					return file.Sync()
+				},
+				func(path string) error {
+					directorySyncs++
+					if test.failDirectory {
+						return injected
+					}
+					return syncDirectoryPath(path)
+				})
+
+			location, err := store.Store(context.Background(), payload)
+			require.ErrorIs(t, err, injected)
+			require.Empty(t, location)
+			require.Equal(t, 1, fileSyncs)
+			if test.failFile {
+				require.Zero(t, directorySyncs)
+			} else {
+				require.Equal(t, 1, directorySyncs)
+			}
+			if !test.reuse && test.failFile {
+				// The unsynced file must not be published under its hash name.
+				entries, err := os.ReadDir(store.root)
+				require.NoError(t, err)
+				require.Empty(t, entries)
+			}
+		})
+	}
+}
+
+func injectSyncs(t *testing.T, file func(*os.File) error, directory func(string) error) {
+	t.Helper()
+	previousFile, previousDirectory := syncFile, syncDirectory
+	syncFile, syncDirectory = file, directory
+	t.Cleanup(func() { syncFile, syncDirectory = previousFile, previousDirectory })
+}
+
 func TestFileStoreVerifiedReuseAndCancellation(t *testing.T) {
 	store, err := NewFileStore(t.TempDir())
 	require.NoError(t, err)
