@@ -429,11 +429,19 @@ func (s *Server) CompleteEntityTask(_ context.Context, result *protos.EntityBatc
 	if batchFailure != nil {
 		// The batch had no effect. Fail its calls and drop its signals rather
 		// than retrying the batch so that a persistent failure can't loop
-		// forever in a test.
+		// forever in a test. Only the first dropped signal's warning carries
+		// the batch error, which can be long; the others refer to it.
+		firstDropped := ""
 		for _, event := range lease.events {
 			if signal := event.GetEntityOperationSignaled(); signal != nil {
-				s.reportDroppedSignalLocked(signal, fmt.Sprintf("operation %q on entity %q: %s",
-					signal.GetOperation(), e.id, batchFailure.GetErrorMessage()))
+				if firstDropped == "" {
+					firstDropped = signal.GetRequestId()
+					s.reportDroppedSignalLocked(signal, fmt.Sprintf("operation %q on entity %q: %s",
+						signal.GetOperation(), e.id, batchFailure.GetErrorMessage()))
+				} else {
+					s.reportDroppedSignalLocked(signal, fmt.Sprintf("operation %q on entity %q: same batch failure as dropped entity signal %s",
+						signal.GetOperation(), e.id, firstDropped))
+				}
 			}
 			if called := event.GetEntityOperationCalled(); called != nil {
 				s.respondToCallerLocked(called, &protos.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_EntityOperationFailed{

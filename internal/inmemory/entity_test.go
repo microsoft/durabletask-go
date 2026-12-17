@@ -537,6 +537,41 @@ func TestFailedEntityBatchReportsDroppedSignals(t *testing.T) {
 	assert.Contains(t, reported[0], `operation "add" on entity "@counter@a": boom`)
 }
 
+func TestFailedEntityBatchReportsLongErrorOnce(t *testing.T) {
+	var reported []string
+	s := NewServer(WithWarningReporter(func(message string) { reported = append(reported, message) }))
+	defer s.Close()
+	s.mu.Lock()
+	var ids []string
+	for range 5 {
+		signal := signalEvent("add")
+		ids = append(ids, signal.GetEntityOperationSignaled().GetRequestId())
+		s.deliverEntityLocked("@counter@a", signal)
+	}
+	item := s.nextEntityWorkItemLocked(nil, 1)
+	s.mu.Unlock()
+	require.NotNil(t, item)
+	require.Len(t, item.GetEntityRequestV2().GetOperationRequests(), len(ids))
+
+	longError := strings.Repeat("e", 16<<10)
+	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
+		CompletionToken: item.GetCompletionToken(),
+		FailureDetails:  failureDetails("failure", "%s", longError),
+	})
+	require.NoError(t, err)
+	require.Len(t, reported, len(ids), "every dropped signal is reported")
+	all := strings.Join(reported, "\n")
+	for i, id := range ids {
+		assert.Contains(t, reported[i], "dropped entity signal "+id)
+		assert.Contains(t, reported[i], `operation "add" on entity "@counter@a"`)
+	}
+	assert.Equal(t, 1, strings.Count(all, longError), "the batch error is reported once")
+	for _, message := range reported[1:] {
+		assert.Contains(t, message, "same batch failure as dropped entity signal "+ids[0])
+		assert.Less(t, len(message), 512)
+	}
+}
+
 func TestEntityStartOfRunningOrchestrationIsReported(t *testing.T) {
 	var reported []string
 	s := NewServer(WithWarningReporter(func(message string) { reported = append(reported, message) }))
