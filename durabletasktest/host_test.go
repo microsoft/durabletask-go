@@ -248,8 +248,8 @@ func TestOversizedActivityResultFailsOnce(t *testing.T) {
 	require.Equal(t, api.RUNTIME_STATUS_COMPLETED, metadata.RuntimeStatus)
 	var failure api.FailureDetails
 	require.NoError(t, metadata.ReadOutput(&failure))
-	assert.Equal(t, api.ErrorType("ActivityResponseTooLarge"), failure.ErrorType)
-	assert.Contains(t, failure.ErrorMessage, "4194304-byte")
+	assert.Equal(t, api.ErrorTypeActivityResponseTooLarge, failure.ErrorType)
+	assert.Contains(t, failure.ErrorMessage, "worker completion bound")
 	assert.True(t, failure.NonRetriable())
 	assert.Equal(t, int32(1), executions.Load())
 }

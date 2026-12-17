@@ -25,6 +25,17 @@ type reference struct {
 }
 
 func Externalize(ctx context.Context, options *api.LargePayloadOptions, value *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	return externalize(ctx, options, value, false)
+}
+
+// ExternalizeAnySize is Externalize without the per-payload threshold: it
+// stores any inline value, keeping existing references and enforcing
+// MaxPayloadBytes. Use it only where an inline value is known not to fit.
+func ExternalizeAnySize(ctx context.Context, options *api.LargePayloadOptions, value *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	return externalize(ctx, options, value, true)
+}
+
+func externalize(ctx context.Context, options *api.LargePayloadOptions, value *wrapperspb.StringValue, anySize bool) (*wrapperspb.StringValue, error) {
 	if value == nil {
 		return value, nil
 	}
@@ -52,7 +63,7 @@ func Externalize(ctx context.Context, options *api.LargePayloadOptions, value *w
 	if len(payload) > normalized.MaxPayloadBytes {
 		return nil, fmt.Errorf("%w: %d bytes exceeds %d", api.ErrLargePayloadTooLarge, len(payload), normalized.MaxPayloadBytes)
 	}
-	if !exceedsThreshold(normalized, len(payload)) {
+	if !anySize && !exceedsThreshold(normalized, len(payload)) {
 		return value, nil
 	}
 	if normalized.TokenStore != nil {

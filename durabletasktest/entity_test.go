@@ -561,13 +561,12 @@ func TestOversizedEntityBatchResultFailsCalls(t *testing.T) {
 	require.NoError(t, metadata.ReadOutput(&failures))
 	require.Len(t, failures, 5)
 	for _, failure := range failures {
-		assert.Equal(t, api.ErrorType("EntityResultTooLarge"), failure.ErrorType)
-		assert.Contains(t, failure.ErrorMessage, "4194304-byte")
+		assert.Equal(t, api.ErrorTypeEntityResultTooLarge, failure.ErrorType)
+		assert.Contains(t, failure.ErrorMessage, "worker completion bound")
 		assert.True(t, failure.NonRetriable())
 	}
 	assert.Equal(t, int32(6), executions.Load(), "each operation runs once")
-	assert.Contains(t, logs.String(), `dropped entity signal`)
-	assert.Contains(t, logs.String(), `operation \"get\" on entity \"@large@a\": the `)
+	assert.Contains(t, logs.String(), `failing the calls and dropping the signals of 6 entity operations`)
 
 	entity, err := host.Client().GetEntity(testContext(t), id)
 	require.NoError(t, err)
