@@ -106,6 +106,58 @@ func TestFileStoreRepairKeepsRenameFailureRetriable(t *testing.T) {
 	require.Equal(t, original, resolved)
 }
 
+func TestFileStoreRenameCollisionKeepsCancellation(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		existing func(original []byte) []byte
+	}{
+		{name: "valid existing file", existing: func(original []byte) []byte { return original }},
+		{name: "corrupt existing file", existing: func([]byte) []byte { return []byte("short") }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := NewFileStore(t.TempDir(), 64)
+			require.NoError(t, err)
+			original := []byte("payload")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			renameErr := errors.New("injected rename failure")
+			previousRename := renameFile
+			renameFile = func(_ string, path string) error {
+				// Another writer publishes the file first, and the caller cancels
+				// before the fallback verification.
+				require.NoError(t, os.WriteFile(path, test.existing(original), 0o600))
+				cancel()
+				return renameErr
+			}
+			t.Cleanup(func() { renameFile = previousRename })
+
+			location, err := store.Store(ctx, original)
+			require.Empty(t, location)
+			require.ErrorIs(t, err, renameErr)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotErrorIs(t, err, api.ErrLargePayloadIntegrity)
+		})
+	}
+}
+
+func TestFileStoreRenameCollisionReportsCorruptionAsText(t *testing.T) {
+	store, err := NewFileStore(t.TempDir(), 64)
+	require.NoError(t, err)
+	renameErr := errors.New("injected rename failure")
+	previousRename := renameFile
+	renameFile = func(_ string, path string) error {
+		require.NoError(t, os.WriteFile(path, []byte("short"), 0o600))
+		return renameErr
+	}
+	t.Cleanup(func() { renameFile = previousRename })
+
+	location, err := store.Store(context.Background(), []byte("payload"))
+	require.Empty(t, location)
+	require.ErrorIs(t, err, renameErr)
+	require.NotErrorIs(t, err, api.ErrLargePayloadIntegrity)
+	require.Contains(t, err.Error(), "SHA-256 mismatch")
+}
+
 func TestFileStoreReportsSyncFailures(t *testing.T) {
 	injected := errors.New("injected sync failure")
 	for _, test := range []struct {

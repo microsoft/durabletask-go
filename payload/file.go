@@ -31,8 +31,13 @@ import (
 //
 // The durability guarantee covers files within the root, not the root itself.
 // Provision the root durably before use: NewFileStore creates a missing root
-// but doesn't sync the new directories' parents. The process needs read access
-// to the root directory, because syncing it requires opening it.
+// but doesn't sync the new directories' parents. Store needs read access to the
+// root directory, because syncing it requires opening it. On Windows, reusing
+// an existing payload file also needs write access to that file, because
+// Windows flushes a file only through a writable handle. Earlier releases
+// reused a file with read access only, so a shared root whose payload files
+// are read-only to some writers needs updated permissions. Resolve needs only
+// read access.
 type FileStore struct {
 	root     string
 	maxBytes int64
@@ -109,13 +114,16 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tempPath, path); err != nil {
+	if err := renameFile(tempPath, path); err != nil {
 		if _, statErr := os.Stat(path); statErr == nil {
 			if _, verifyErr := s.Resolve(ctx, location); verifyErr != nil {
-				// The rename may have failed while repairing a corrupt file, for
-				// example because a reader holds it open on Windows. Report the
-				// rename failure, which is retriable, not the corruption.
-				return "", fmt.Errorf("failed to publish payload file: %w (existing file: %v)", err, verifyErr) //nolint:errorlint // Wrapping the corruption would hide the retriable rename failure.
+				if isCorruptPayloadFile(verifyErr) {
+					// The rename may have failed while repairing a corrupt file, for
+					// example because a reader holds it open on Windows. Report the
+					// rename failure, which is retriable, not the corruption.
+					return "", fmt.Errorf("failed to publish payload file: %w (existing file: %v)", err, verifyErr) //nolint:errorlint // Wrapping the corruption would hide the retriable rename failure.
+				}
+				return "", fmt.Errorf("failed to publish payload file: %w (existing file: %w)", err, verifyErr)
 			}
 			return s.syncReused(path, location)
 		}
@@ -124,10 +132,12 @@ func (s *FileStore) Store(ctx context.Context, payload []byte) (string, error) {
 	return s.syncPublished(location)
 }
 
-// syncFile and syncDirectory are variables so tests can inject sync failures.
+// syncFile, syncDirectory and renameFile are variables so tests can inject
+// failures.
 var (
 	syncFile      = (*os.File).Sync
 	syncDirectory = syncDirectoryPath
+	renameFile    = os.Rename
 )
 
 // syncReused makes an existing payload file durable before Store returns its
