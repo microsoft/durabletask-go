@@ -918,9 +918,10 @@ func (w *TaskHubGrpcWorker) processEntityV2(
 			result = failEntityOperations(completionToken, state, operationInfos, nil, compact, time.Time{})
 		}
 		if proto.Size(result) > maxBytes && w.options.largePayloads != nil {
-			// The unchanged state may have arrived inline. Store it only now,
-			// when the send is otherwise known to fail. References are kept.
-			externalized, err := largepayload.Externalize(ctx, w.options.largePayloads, state)
+			// The unchanged state may have arrived inline, possibly below the
+			// store's threshold. Store it only now, when the send is otherwise
+			// known to fail. References are kept.
+			externalized, err := largepayload.ExternalizeAnySize(ctx, w.options.largePayloads, state)
 			if err != nil {
 				w.logger.Errorf("%s: failed to externalize the unchanged entity state for the failed batch: %v", request.GetInstanceId(), err)
 				if entityProcessingCanceled(ctx, err) {

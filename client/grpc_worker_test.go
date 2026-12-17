@@ -1486,17 +1486,23 @@ func TestTaskHubGrpcWorkerExternalizesUnchangedStateForCompactEntityFailure(t *t
 	inline := strings.Repeat("s", 80*1024)
 	reference, err := largepayload.Externalize(context.Background(), options, wrapperspb.String(inline))
 	require.NoError(t, err)
+	// Below the store's threshold, but too large for the compact failure.
+	belowThreshold := strings.Repeat("s", 65_400)
+	highThreshold := &api.LargePayloadOptions{Store: store, Resolver: store, ThresholdBytes: 64 * 1024, MaxPayloadBytes: 1 << 20}
 
 	for _, test := range []struct {
-		name  string
-		state *wrapperspb.StringValue
+		name    string
+		options *api.LargePayloadOptions
+		inline  string
+		state   *wrapperspb.StringValue
 	}{
-		{"inline state", wrapperspb.String(inline)},
-		{"externalized state", reference},
+		{"inline state", options, inline, wrapperspb.String(inline)},
+		{"externalized state", options, inline, reference},
+		{"inline state below the threshold", highThreshold, belowThreshold, wrapperspb.String(belowThreshold)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := new(fakeSchedulerClient)
-			worker := newFakeWorker(t, client, WithMaxOrchestratorCompletionBytes(maxBytes), WithWorkerLargePayloads(options))
+			worker := newFakeWorker(t, client, WithMaxOrchestratorCompletionBytes(maxBytes), WithWorkerLargePayloads(test.options))
 			request, _ := newOversizedEntityBatch(operations, 0, maxBytes)
 			request.EntityState = test.state
 			// Failure details are never externalized, so they force the fallback.
@@ -1521,9 +1527,9 @@ func TestTaskHubGrpcWorkerExternalizesUnchangedStateForCompactEntityFailure(t *t
 			completion := client.entityCompletions[0]
 			require.LessOrEqual(t, proto.Size(completion), maxBytes)
 			require.Len(t, completion.Results, operations)
-			hydrated, err := largepayload.Hydrate(context.Background(), options, completion.EntityState)
+			hydrated, err := largepayload.Hydrate(context.Background(), test.options, completion.EntityState)
 			require.NoError(t, err)
-			require.Equal(t, inline, hydrated.GetValue(), "the original state is kept")
+			require.Equal(t, test.inline, hydrated.GetValue(), "the original state is kept")
 			for _, result := range completion.Results {
 				require.Equal(t, string(api.ErrorTypeEntityResultTooLarge), result.GetFailure().GetFailureDetails().GetErrorType())
 			}

@@ -198,7 +198,8 @@ including its retryability, when those failures fit in the bound; every other
 call fails with the non-retriable `EntityResultTooLarge`. If the failures don't
 fit, every call fails with `EntityResultTooLarge`, without the message or
 timings. If inline state is still too large, the worker stores it with the
-configured large-payload store. If the entity's state and the routing of its
+configured large-payload store, even below the store's threshold. If the
+entity's state and the routing of its
 operations still exceed the bound, no result for the batch can fit: the worker
 logs an error and sends the result anyway. It may still succeed if the
 transport limit is higher than the bound; if the send is rejected, the batch
