@@ -456,6 +456,21 @@ func TestReplacedPropertyKeysNeverOverwriteValidKeys(t *testing.T) {
 			t.Fatal("nested collision was not flagged")
 		}
 	})
+	t.Run("valid key evicts replaced value after the allowance is exhausted", func(t *testing.T) {
+		err := malformedError{properties: map[string]any{"field\x80": "replaced"}}
+		details := failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {
+			// Converting "a" discards more than the whole allowance before the valid key is reached.
+			return map[string]any{"a": strings.Repeat("\xff", 22000), "field\uFFFD": "valid"}
+		}))
+		requireEncodable(t, details)
+		properties := details.GetProperties()
+		if value, ok := properties["field\uFFFD"]; ok && value.GetStringValue() == "replaced" {
+			t.Fatalf("valid key kept the replaced value: %v", properties)
+		}
+		if !properties["go.propertiesTruncated"].GetBoolValue() {
+			t.Fatal("collision was not flagged")
+		}
+	})
 	t.Run("same malformed key from both providers", func(t *testing.T) {
 		err := malformedError{properties: map[string]any{"field\xff": "first"}}
 		details := failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {

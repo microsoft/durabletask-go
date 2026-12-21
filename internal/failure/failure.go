@@ -269,9 +269,13 @@ func addProperties(
 	truncated := false
 	for _, rawKey := range keys {
 		if len(rawKey) > budget.discardAllowance() {
-			// Skipped without reading the key, so many oversized or colliding keys stay cheap.
-			// This also skips a valid key that would have evicted a value stored under a replaced
-			// spelling, but only after a whole allowance of work was discarded; the drop is flagged.
+			// Skipped without validating or replacing the key, so many oversized or colliding
+			// keys stay cheap. A valid spelling of a key stored under a replaced spelling still
+			// evicts that value. The check compares only against the stored replaced keys, at most
+			// maxPropertyCount of them, and compares bytes only when the lengths match.
+			if evictReplaced(details, budget, replaced, rawKey) {
+				budget.discard(len(rawKey))
+			}
 			truncated = true
 			continue
 		}
@@ -299,10 +303,7 @@ func addProperties(
 					budget.discard(len(rawKey))
 					continue
 				}
-				delete(details.Properties, key)
-				delete(replaced, key)
-				budget.count--
-				budget.bytes -= len(key) + proto.Size(oldValue)
+				evictReplaced(details, budget, replaced, key)
 				exists = false
 			}
 		}
@@ -364,6 +365,22 @@ func addProperties(
 		details.Properties[propertiesTruncatedKey] = structpb.NewBoolValue(true)
 		budget.truncated = true
 	}
+}
+
+// evictReplaced removes the value stored under key if it came from a replaced spelling, and
+// reports whether it did. key must be a stored key's valid spelling for a match.
+func evictReplaced(details *protos.TaskFailureDetails, budget *propertyBudget, replaced replacedKeys, key string) bool {
+	for stored := range replaced {
+		if len(stored) != len(key) || stored != key {
+			continue
+		}
+		budget.count--
+		budget.bytes -= len(key) + proto.Size(details.Properties[key])
+		delete(details.Properties, key)
+		delete(replaced, key)
+		return true
+	}
+	return false
 }
 
 func failureDetailsProperty(details *protos.TaskFailureDetails, depth int) map[string]any {
