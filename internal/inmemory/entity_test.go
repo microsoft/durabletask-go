@@ -517,6 +517,89 @@ func TestFailedSignalBatchNotifiesWorkItemStreams(t *testing.T) {
 	}
 }
 
+func TestFailedEntityBatchReportsDroppedSignals(t *testing.T) {
+	var reported []string
+	s := NewServer(WithWarningReporter(func(message string) { reported = append(reported, message) }))
+	defer s.Close()
+	s.mu.Lock()
+	signal := signalEvent("add")
+	s.deliverEntityLocked("@counter@a", signal)
+	item := s.nextEntityWorkItemLocked(nil, 1)
+	s.mu.Unlock()
+	require.NotNil(t, item)
+
+	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
+		CompletionToken: item.GetCompletionToken(),
+		FailureDetails:  failureDetails("failure", "boom"),
+	})
+	require.NoError(t, err)
+	require.Len(t, reported, 1, "a signal dropped by a failed batch is reported")
+	assert.Contains(t, reported[0], "dropped entity signal "+signal.GetEntityOperationSignaled().GetRequestId())
+	assert.Contains(t, reported[0], `operation "add" on entity "@counter@a": boom`)
+}
+
+func TestFailedEntityBatchReportsLongErrorOnce(t *testing.T) {
+	var reported []string
+	s := NewServer(WithWarningReporter(func(message string) { reported = append(reported, message) }))
+	defer s.Close()
+	s.mu.Lock()
+	var ids []string
+	for range 5 {
+		signal := signalEvent("add")
+		ids = append(ids, signal.GetEntityOperationSignaled().GetRequestId())
+		s.deliverEntityLocked("@counter@a", signal)
+	}
+	item := s.nextEntityWorkItemLocked(nil, 1)
+	s.mu.Unlock()
+	require.NotNil(t, item)
+	require.Len(t, item.GetEntityRequestV2().GetOperationRequests(), len(ids))
+
+	longError := strings.Repeat("e", 16<<10)
+	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
+		CompletionToken: item.GetCompletionToken(),
+		FailureDetails:  failureDetails("failure", "%s", longError),
+	})
+	require.NoError(t, err)
+	require.Len(t, reported, len(ids), "every dropped signal is reported")
+	all := strings.Join(reported, "\n")
+	for i, id := range ids {
+		assert.Contains(t, reported[i], "dropped entity signal "+id)
+		assert.Contains(t, reported[i], `operation "add" on entity "@counter@a"`)
+	}
+	assert.Equal(t, 1, strings.Count(all, longError), "the batch error is reported once")
+	for _, message := range reported[1:] {
+		assert.Contains(t, message, "same batch failure as dropped entity signal "+ids[0])
+		assert.Less(t, len(message), 512)
+	}
+}
+
+func TestEntityStartOfRunningOrchestrationIsReported(t *testing.T) {
+	var reported []string
+	s := NewServer(WithWarningReporter(func(message string) { reported = append(reported, message) }))
+	defer s.Close()
+	s.mu.Lock()
+	existing := s.newInstanceLocked("existing", "orchestrator", nil, nil, nil, nil, nil, nil)
+	s.deliverEntityLocked("@counter@a", signalEvent("start"))
+	item := s.nextEntityWorkItemLocked(nil, 1)
+	s.mu.Unlock()
+	require.NotNil(t, item)
+
+	_, err := s.CompleteEntityTask(context.Background(), &protos.EntityBatchResult{
+		CompletionToken: item.GetCompletionToken(),
+		Results:         []*protos.OperationResult{{ResultType: &protos.OperationResult_Success{Success: &protos.OperationResultSuccess{}}}},
+		Actions: []*protos.OperationAction{{OperationActionType: &protos.OperationAction_StartNewOrchestration{
+			StartNewOrchestration: &protos.StartNewOrchestrationAction{InstanceId: "existing", Name: "other"},
+		}}},
+	})
+	require.NoError(t, err)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Same(t, existing, s.instances["existing"], "the running instance isn't replaced")
+	require.Len(t, reported, 1, "the skipped start reaches the warning reporter without a logger")
+	assert.Contains(t, reported[0], `skipped orchestration "other" started by entity "@counter@a": instance "existing" is already`)
+}
+
 func TestQueryEntitiesResumesAfterLastReturnedEntity(t *testing.T) {
 	s := NewServer()
 	defer s.Close()
