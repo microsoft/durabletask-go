@@ -3,9 +3,11 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -404,17 +406,39 @@ func (c *racingSchedulerClient) GetWorkItems(
 	return c.racing, nil
 }
 
+// gatedReleaseLogger holds the first log of a queued work item's release until
+// open is closed, pausing the dispatcher before it frees its queue place.
+type gatedReleaseLogger struct {
+	api.Logger
+	paused atomic.Bool
+	open   chan struct{}
+}
+
+func (l *gatedReleaseLogger) Debug(v ...any) {
+	l.Logger.Debug(v...)
+	if strings.Contains(fmt.Sprint(v...), "queued work item released") && l.paused.CompareAndSwap(false, true) {
+		<-l.open
+	}
+}
+
 // A delivery that races the silence timeout arrives after the cancellation has
 // released its lease, so the backend redelivers it. It must not run, whether a
-// slot is free or it would have to queue, and there is nothing to abandon.
+// slot is free, it would have to queue, or the queue is full when shutdown
+// starts, and there is nothing to abandon.
 func TestSilenceTimeoutReleasesAConcurrentlyDeliveredWorkItem(t *testing.T) {
-	for _, slot := range []string{"free slot", "occupied slot"} {
+	for _, slot := range []string{"free slot", "occupied slot", "full queue"} {
 		t.Run(slot, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				inner := &fakeSchedulerClient{stream: newFakeWorkItemStream(0)}
 				racing := &racingStream{item: completionTestActivity("raced").item}
-				if slot == "occupied slot" {
+				switch slot {
+				case "occupied slot":
 					racing.before = []*protos.WorkItem{completionTestActivity("running").item}
+				case "full queue":
+					racing.before = []*protos.WorkItem{
+						completionTestActivity("running").item,
+						completionTestActivity("queued").item,
+					}
 				}
 				client := &racingSchedulerClient{fakeSchedulerClient: inner, racing: racing}
 				worker := newFakeWorker(t, inner,
@@ -424,30 +448,49 @@ func TestSilenceTimeoutReleasesAConcurrentlyDeliveredWorkItem(t *testing.T) {
 				worker.clientFactory = func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
 					return client, nil, nil
 				}
+				logger := &gatedReleaseLogger{Logger: worker.logger, open: make(chan struct{})}
+				var openOnce sync.Once
+				openGate := func() { openOnce.Do(func() { close(logger.open) }) }
+				if slot == "full queue" {
+					worker.logger = logger
+				}
 				activities := newBlockingActivities(t)
 				worker.executor = &recordingExecutor{executeActivity: activities.execute}
 				require.NoError(t, worker.Start(context.Background()))
 				t.Cleanup(func() {
+					openGate()
 					activities.releaseAll()
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
 					require.NoError(t, worker.Shutdown(ctx))
 				})
-				if slot == "occupied slot" {
+				if slot != "free slot" {
 					require.Equal(t, "running", awaitCompletionTest(t, activities.started))
 				}
 
 				time.Sleep(2 * worker.options.silentDisconnectTimeout)
 				requireNoActivityStart(t, activities, "a delivery that raced the silence timeout ran without a lease")
+				if slot == "full queue" {
+					// The dispatcher is paused releasing "queued", so the queue
+					// is still full and the raced delivery blocks intake. Stop
+					// intake while it waits there.
+					require.True(t, logger.paused.Load())
+					shutdownDone := make(chan error, 1)
+					go func() { shutdownDone <- worker.Shutdown(context.Background()) }()
+					synctest.Wait()
+					openGate()
+					activities.release("running")
+					require.NoError(t, awaitCompletionTest(t, shutdownDone))
+				}
 				activities.release("running")
 				requireNoActivityStart(t, activities, "a delivery that raced the silence timeout ran without a lease")
 				_, completions, abandons := inner.counts()
-				if slot == "occupied slot" {
-					require.Equal(t, 1, completions)
-				} else {
+				if slot == "free slot" {
 					require.Zero(t, completions)
+				} else {
+					require.Equal(t, 1, completions)
 				}
-				require.Zero(t, abandons)
+				require.Zero(t, abandons, "a delivery whose lease already ended must not be abandoned")
 			})
 		})
 	}

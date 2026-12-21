@@ -385,6 +385,12 @@ func (w *TaskHubGrpcWorker) dispatch(
 			connection.finishWorkItem(run)
 			return errSettlementRecovery
 		case <-run.intakeCtx.Done():
+			if connection.isRetired() {
+				// The stream already released this delivery's lease, so there
+				// is nothing to abandon; the backend redelivers it.
+				w.releaseRetiredWorkItem(run, connection)
+				return run.intakeCtx.Err()
+			}
 			defer connection.finishWorkItem(run)
 			abandon(run.processingCtx)
 			return run.intakeCtx.Err()
