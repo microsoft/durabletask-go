@@ -307,6 +307,13 @@ func addProperties(
 				exists = false
 			}
 		}
+		if !exists && budget.count >= maxPropertyCount {
+			// No slot for a new key, so its value isn't converted. Overrides and evictions of
+			// stored keys need no new slot, so later keys are still processed.
+			budget.discard(len(rawKey))
+			truncated = true
+			continue
+		}
 		converter := valueConverter{remaining: maxPropertyValueBytes - len(key)}
 		value := converter.convert(properties[rawKey], 0)
 		if converter.collided {
@@ -334,10 +341,6 @@ func addProperties(
 		countDelta := 1
 		if exists {
 			countDelta = 0
-		}
-		if budget.count+countDelta > maxPropertyCount {
-			truncated = true
-			break
 		}
 		if budget.bytes-oldSize+size > maxPropertiesBytes {
 			// Skip a property that does not fit so that later, smaller ones are still kept.
@@ -425,7 +428,7 @@ const (
 // too, which can only stop conversion early.
 type valueConverter struct {
 	remaining int
-	// used counts the bytes charged, which tracks the work done.
+	// used counts the work done: the bytes charged, plus the key lists collected for maps.
 	used     int
 	collided bool
 }
@@ -505,12 +508,15 @@ func (c *valueConverter) convert(value any, depth int) *structpb.Value {
 			c.remaining = -1
 			return nil
 		}
+		// Sorting needs every key before any is charged, so the key list is counted as work
+		// up front. Its length is already bounded by the check above.
+		c.used += reflected.Len() * (minFieldFramingBytes + minValueBytes)
 		keys := make([]string, 0, reflected.Len())
 		for _, key := range reflected.MapKeys() {
 			keys = append(keys, key.String())
 		}
 		sort.Strings(keys)
-		fields := make(map[string]*structpb.Value, len(keys))
+		fields := make(map[string]*structpb.Value)
 		for _, rawKey := range keys {
 			key := c.text(rawKey)
 			if c.exhausted() || !c.charge(minFieldFramingBytes) {
@@ -539,7 +545,8 @@ func (c *valueConverter) convert(value any, depth int) *structpb.Value {
 			c.remaining = -1
 			return nil
 		}
-		values := make([]*structpb.Value, 0, reflected.Len())
+		// Grown as elements are accepted, so a rejected element doesn't waste a full reservation.
+		var values []*structpb.Value
 		for i := 0; i < reflected.Len(); i++ {
 			if !c.charge(minElementFramingBytes) {
 				return nil

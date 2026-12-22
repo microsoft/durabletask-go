@@ -316,6 +316,21 @@ func TestMalformedPropertiesHaveBoundedConversionCost(t *testing.T) {
 		}
 		return nil
 	})
+	// The budget is full, so every later property that shares a large container is skipped.
+	// Each skip must not allocate in proportion to the container.
+	sharedSlice := make([]string, 8000)
+	sharedSlice[0] = strings.Repeat("x", 32769)
+	sharedMap := make(map[string]string, 5000)
+	for i := range 5000 {
+		sharedMap[fmt.Sprintf("%04d", i)] = ""
+	}
+	sharedMap["0000"] = strings.Repeat("x", 32769)
+	skippedSlices := map[string]any{"a": strings.Repeat("x", 32763), "b": strings.Repeat("x", 32763)}
+	skippedMaps := map[string]any{"a": strings.Repeat("x", 32763), "b": strings.Repeat("x", 32763)}
+	for i := range 1024 {
+		skippedSlices[fmt.Sprintf("x%04d", i)] = sharedSlice
+		skippedMaps[fmt.Sprintf("x%04d", i)] = sharedMap
+	}
 	toProto := func(properties map[string]any) func() *protos.TaskFailureDetails {
 		return func() *protos.TaskFailureDetails {
 			return failure.ToProto(&api.FailureDetails{ErrorType: "Bad", Properties: properties})
@@ -329,6 +344,8 @@ func TestMalformedPropertiesHaveBoundedConversionCost(t *testing.T) {
 		"1000000 empty maps":             toProto(map[string]any{"values": make([]map[string]any, 1000000)}),
 		"256 colliding top-level keys":   toProto(collidingTop),
 		"512 colliding 32 KiB keys":      toProto(collidingLong),
+		"1024 skipped large slices":      toProto(skippedSlices),
+		"1024 skipped large maps":        toProto(skippedMaps),
 		"256 joined malformed branches": func() *protos.TaskFailureDetails {
 			return failure.FromError(errors.Join(joined...), joinedProvider)
 		},
@@ -470,6 +487,18 @@ func TestReplacedPropertyKeysNeverOverwriteValidKeys(t *testing.T) {
 		if !properties["go.propertiesTruncated"].GetBoolValue() {
 			t.Fatal("collision was not flagged")
 		}
+	})
+	t.Run("valid key wins when the property count is full between spellings", func(t *testing.T) {
+		provided := map[string]any{"field\uFFFD": "valid"}
+		for i := range 64 {
+			provided[fmt.Sprintf("a%02d", i)] = true
+		}
+		err := malformedError{properties: map[string]any{"field\x80": "replaced"}}
+		details := failure.FromError(err, api.ErrorPropertiesProviderFunc(func(error) map[string]any {
+			return provided
+		}))
+		requireEncodable(t, details)
+		assertKept(t, details.GetProperties(), "field\uFFFD", "valid")
 	})
 	t.Run("same malformed key from both providers", func(t *testing.T) {
 		err := malformedError{properties: map[string]any{"field\xff": "first"}}
