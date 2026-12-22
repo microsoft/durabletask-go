@@ -36,7 +36,7 @@ func BenchmarkHealthyActivityDispatch(b *testing.B) {
 				return result, nil
 			}}
 			run := newRunLoopTestRun()
-			run.activitySlots = make(chan struct{}, 32)
+			run.activities = newWorkItemQueue(32)
 			defer run.cancelProcessing()
 			defer run.cancelIntake()
 			connection, err := w.connect(run.intakeCtx)
@@ -54,6 +54,10 @@ func BenchmarkHealthyActivityDispatch(b *testing.B) {
 				}
 			}
 			run.pending.Wait()
+			b.StopTimer()
+			// Overflow starts a dispatcher, which only exits once its queue closes.
+			run.closeWorkItemQueues()
+			run.dispatchers.Wait()
 		})
 	}
 }

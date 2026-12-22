@@ -3,12 +3,15 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/microsoft/durabletask-go/api"
@@ -241,9 +244,9 @@ func (c *replaySchedulerClient) GetWorkItems(
 
 func newRunLoopTestRun() *grpcWorkerRun {
 	run := &grpcWorkerRun{
-		orchestrationSlots: make(chan struct{}, 1),
-		activitySlots:      make(chan struct{}, 1),
-		entitySlots:        make(chan struct{}, 1),
+		orchestrations: newWorkItemQueue(1),
+		activities:     newWorkItemQueue(1),
+		entities:       newWorkItemQueue(1),
 	}
 	run.intakeCtx, run.cancelIntake = context.WithCancel(context.Background())
 	run.processingCtx, run.cancelProcessing = context.WithCancel(context.Background())
@@ -365,16 +368,23 @@ func TestTransientConnectFailuresEscalateWithinTheReconnectLoop(t *testing.T) {
 	}, waits.snapshot()[:4])
 }
 
-// racingStream stays silent until the worker cancels the stream and then
-// delivers a work item, reproducing a message that races the silence timeout.
+// racingStream returns any before items at once, then stays silent until the
+// worker cancels the stream and delivers item, reproducing a message that races
+// the silence timeout.
 type racingStream struct {
 	protos.TaskHubSidecarService_GetWorkItemsClient
 	ctx       context.Context
+	before    []*protos.WorkItem
 	item      *protos.WorkItem
 	delivered atomic.Bool
 }
 
 func (s *racingStream) Recv() (*protos.WorkItem, error) {
+	if len(s.before) > 0 {
+		item := s.before[0]
+		s.before = s.before[1:]
+		return item, nil
+	}
 	<-s.ctx.Done()
 	if s.delivered.Swap(true) {
 		return nil, status.FromContextError(s.ctx.Err()).Err()
@@ -396,45 +406,94 @@ func (c *racingSchedulerClient) GetWorkItems(
 	return c.racing, nil
 }
 
-func TestSilenceTimeoutDoesNotDropAConcurrentlyDeliveredWorkItem(t *testing.T) {
-	inner := &fakeSchedulerClient{stream: newFakeWorkItemStream(0)}
-	client := &racingSchedulerClient{
-		fakeSchedulerClient: inner,
-		racing: &racingStream{item: &protos.WorkItem{
-			Request: &protos.WorkItem_ActivityRequest{ActivityRequest: &protos.ActivityRequest{
-				Name:                  "activity",
-				TaskId:                1,
-				OrchestrationInstance: &protos.OrchestrationInstance{InstanceId: "instance"},
-			}},
-			CompletionToken: "raced-token",
-		}},
-	}
-	worker := newFakeWorker(t, inner, WithWorkerSilentDisconnectTimeout(10*time.Millisecond))
-	worker.clientFactory = func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
-		return client, nil, nil
-	}
-	worker.executor = &recordingExecutor{
-		executeActivity: func(context.Context, api.InstanceID, *protos.HistoryEvent) (*protos.HistoryEvent, error) {
-			return &protos.HistoryEvent{
-				EventType: &protos.HistoryEvent_TaskCompleted{TaskCompleted: &protos.TaskCompletedEvent{}},
-			}, nil
-		},
-	}
+// gatedReleaseLogger holds the first log of a queued work item's release until
+// open is closed, pausing the dispatcher before it frees its queue place.
+type gatedReleaseLogger struct {
+	api.Logger
+	paused atomic.Bool
+	open   chan struct{}
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	require.NoError(t, worker.Start(ctx))
-	require.Eventually(t, func() bool {
-		inner.mu.Lock()
-		defer inner.mu.Unlock()
-		return len(inner.activityCompletions) == 1
-	}, 5*time.Second, time.Millisecond, "the work item delivered with the silence timeout was dropped")
+func (l *gatedReleaseLogger) Debug(v ...any) {
+	l.Logger.Debug(v...)
+	if strings.Contains(fmt.Sprint(v...), "queued work item released") && l.paused.CompareAndSwap(false, true) {
+		<-l.open
+	}
+}
 
-	cancel()
-	require.NoError(t, worker.Shutdown(context.Background()))
-	inner.mu.Lock()
-	defer inner.mu.Unlock()
-	require.Equal(t, "raced-token", inner.activityCompletions[0].CompletionToken)
-	require.Zero(t, inner.activityAbandons)
+// A delivery that races the silence timeout arrives after the cancellation has
+// released its lease, so the backend redelivers it. It must not run, whether a
+// slot is free, it would have to queue, or the queue is full when shutdown
+// starts, and there is nothing to abandon.
+func TestSilenceTimeoutReleasesAConcurrentlyDeliveredWorkItem(t *testing.T) {
+	for _, slot := range []string{"free slot", "occupied slot", "full queue"} {
+		t.Run(slot, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inner := &fakeSchedulerClient{stream: newFakeWorkItemStream(0)}
+				racing := &racingStream{item: completionTestActivity("raced").item}
+				switch slot {
+				case "occupied slot":
+					racing.before = []*protos.WorkItem{completionTestActivity("running").item}
+				case "full queue":
+					racing.before = []*protos.WorkItem{
+						completionTestActivity("running").item,
+						completionTestActivity("queued").item,
+					}
+				}
+				client := &racingSchedulerClient{fakeSchedulerClient: inner, racing: racing}
+				worker := newFakeWorker(t, inner,
+					WithMaxConcurrentActivityWorkItems(1),
+					WithWorkerSilentDisconnectTimeout(time.Second),
+				)
+				worker.clientFactory = func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+					return client, nil, nil
+				}
+				logger := &gatedReleaseLogger{Logger: worker.logger, open: make(chan struct{})}
+				var openOnce sync.Once
+				openGate := func() { openOnce.Do(func() { close(logger.open) }) }
+				if slot == "full queue" {
+					worker.logger = logger
+				}
+				activities := newBlockingActivities(t)
+				worker.executor = &recordingExecutor{executeActivity: activities.execute}
+				require.NoError(t, worker.Start(context.Background()))
+				t.Cleanup(func() {
+					openGate()
+					activities.releaseAll()
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					require.NoError(t, worker.Shutdown(ctx))
+				})
+				if slot != "free slot" {
+					require.Equal(t, "running", awaitCompletionTest(t, activities.started))
+				}
+
+				time.Sleep(2 * worker.options.silentDisconnectTimeout)
+				requireNoActivityStart(t, activities, "a delivery that raced the silence timeout ran without a lease")
+				if slot == "full queue" {
+					// The dispatcher is paused releasing "queued", so the queue
+					// is still full and the raced delivery blocks intake. Stop
+					// intake while it waits there.
+					require.True(t, logger.paused.Load())
+					shutdownDone := make(chan error, 1)
+					go func() { shutdownDone <- worker.Shutdown(context.Background()) }()
+					synctest.Wait()
+					openGate()
+					activities.release("running")
+					require.NoError(t, awaitCompletionTest(t, shutdownDone))
+				}
+				activities.release("running")
+				requireNoActivityStart(t, activities, "a delivery that raced the silence timeout ran without a lease")
+				_, completions, abandons := inner.counts()
+				if slot == "free slot" {
+					require.Zero(t, completions)
+				} else {
+					require.Equal(t, 1, completions)
+				}
+				require.Zero(t, abandons, "a delivery whose lease already ended must not be abandoned")
+			})
+		})
+	}
 }
 
 // silencedRecv blocks until the silence timer cancels the stream and then
@@ -679,6 +738,29 @@ func TestWorkerLimitOptionValidation(t *testing.T) {
 	require.NoError(t, WithMaxOrchestratorCompletionBytes(64*1024)(&options))
 	require.NoError(t, WithMaxOrchestratorCompletionBytes(DefaultMaxOrchestratorCompletionBytes)(&options))
 	require.Equal(t, 64*1024, options.maxOrchestratorCompletionBytes)
+}
+
+func TestWorkerStartAtMaximumConcurrencyDoesNotPreallocateQueues(t *testing.T) {
+	errFactory := errors.New("factory failed")
+	worker, err := newTaskHubGrpcWorker(
+		func(context.Context) (protos.TaskHubSidecarServiceClient, io.Closer, error) {
+			return nil, nil, errFactory
+		},
+		task.NewTaskRegistry(),
+		api.DefaultLogger(),
+		WithMaxConcurrentOrchestrationWorkItems(math.MaxInt32),
+		WithMaxConcurrentActivityWorkItems(math.MaxInt32),
+		WithMaxConcurrentEntityWorkItems(math.MaxInt32),
+	)
+	require.NoError(t, err)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = worker.Start(context.Background())
+	runtime.ReadMemStats(&after)
+	require.ErrorIs(t, err, errFactory)
+	// Queue storage must follow the queued work items, not the limit.
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
 }
 
 func TestWorkerOptionValidationRejectsInvalidConfiguration(t *testing.T) {

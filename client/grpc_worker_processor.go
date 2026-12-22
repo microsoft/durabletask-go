@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/microsoft/durabletask-go/api"
@@ -52,11 +53,15 @@ func (w *TaskHubGrpcWorker) consumeConnection(run *grpcWorkerRun, connection *gr
 			w.logger.Warn("unconfirmed work item abandonment; draining the gRPC stream before reconnecting")
 			select {
 			case <-connection.recoveryDrained:
+			case <-connection.retiredSignal():
+				// The stream already ended and released every lease, so there
+				// is nothing left to drain before reconnecting.
+				return
 			case <-run.intakeCtx.Done():
 			case <-time.After(time.Until(connection.recoveryDeadline)):
 				if run.intakeCtx.Err() == nil {
 					w.logger.Warn("settlement drain timed out; outstanding work may be redelivered")
-					connection.cancelStream()
+					connection.releaseLeases()
 					return
 				}
 			}
@@ -128,6 +133,10 @@ func (w *TaskHubGrpcWorker) receiveWorkItem(run *grpcWorkerRun, connection *grpc
 	}
 	workItem, err := recvBeforeSilenceTimeout(connection.stream.Recv, cancelOnSilence, w.options.silentDisconnectTimeout)
 	if err != nil {
+		// A failed Recv ends the stream and its leases. Fence queued work now
+		// rather than when the connection retires, so a slot freed meanwhile
+		// cannot start an item the backend will redeliver.
+		connection.releaseLeases()
 		// A buffered delivery may have won the previous Recv even though its
 		// timer canceled the stream. Preserve that cause on the next Recv.
 		if isStreamCancellation(err) {
@@ -155,10 +164,11 @@ func (w *TaskHubGrpcWorker) receiveWorkItem(run *grpcWorkerRun, connection *grpc
 // recvBeforeSilenceTimeout receives one message from a server stream, canceling
 // the stream and reporting errSilentDisconnect if nothing arrives before the
 // configured silent disconnect timeout. A message that is delivered
-// concurrently with the timeout is still returned: the stream is already
-// canceled and the following receive reports the disconnect, so the caller
-// never silently drops a delivered work item that the service considers
-// dispatched.
+// concurrently with the timeout is still returned rather than lost inside the
+// receive: the stream is already canceled and the following receive reports
+// the disconnect. Because the cancellation released that delivery's lease,
+// admission releases it without running it, logs the release, and the backend
+// redelivers it.
 //
 // A terminal error that races the timeout is only rewritten to
 // errSilentDisconnect when it is the cancellation the timer itself induced.
@@ -198,7 +208,7 @@ func (w *TaskHubGrpcWorker) dispatchOrchestration(
 	completionToken string,
 	request *protos.OrchestratorRequest,
 ) error {
-	return w.dispatch(run, connection, run.orchestrationSlots,
+	return w.dispatch(run, connection, run.orchestrations,
 		func(ctx context.Context) { w.abandonOrchestration(ctx, connection.client, completionToken) },
 		func(ctx context.Context) workItemSettlement {
 			return w.processOrchestration(ctx, connection.client, completionToken, request)
@@ -212,7 +222,7 @@ func (w *TaskHubGrpcWorker) dispatchActivity(
 	completionToken string,
 	request *protos.ActivityRequest,
 ) error {
-	return w.dispatch(run, connection, run.activitySlots,
+	return w.dispatch(run, connection, run.activities,
 		func(ctx context.Context) { w.abandonActivity(ctx, connection.client, completionToken) },
 		func(ctx context.Context) workItemSettlement {
 			return w.processActivity(ctx, connection.client, completionToken, request)
@@ -229,40 +239,186 @@ func (w *TaskHubGrpcWorker) dispatchEntity(
 	return w.dispatch(
 		run,
 		connection,
-		run.entitySlots,
+		run.entities,
 		func(ctx context.Context) { w.abandonEntity(ctx, connection.client, completionToken) },
 		process,
 	)
 }
 
-// dispatch reserves a concurrency slot and runs process in the background under
-// the processing context, so a graceful drain can still complete in-flight work.
-// If intake is canceled before a slot is free, the work item is abandoned instead.
+// workItemQueue admits one kind of work item. Each kind has its own
+// concurrency slots and its own FIFO of received work items that wait for a
+// slot, so a kind at its limit does not stop the receive loop from reading
+// other kinds. One dispatcher goroutine per kind drains the FIFO in order.
+type workItemQueue struct {
+	slots chan struct{}
+	limit int
+
+	mu sync.Mutex
+	// items holds the work items waiting for a slot, oldest first. Its storage
+	// follows the items actually queued, not the concurrency limit.
+	items []queuedWorkItem
+	// waiting counts the queued items plus the one the dispatcher holds. Up to
+	// limit may wait; the receive loop blocks while waiting is at the limit.
+	// Only the receive loop increments it, so a zero means the dispatcher holds
+	// nothing that a new delivery could overtake.
+	waiting int
+	closed  bool
+	// itemAdded wakes the dispatcher and itemTaken wakes the receive loop. Each
+	// has a single waiter, so one buffered signal cannot be lost.
+	itemAdded       chan struct{}
+	itemTaken       chan struct{}
+	startDispatcher sync.Once
+}
+
+type queuedWorkItem struct {
+	connection *grpcWorkerConnection
+	abandon    func(context.Context)
+	process    func(context.Context) workItemSettlement
+}
+
+func newWorkItemQueue(limit int) *workItemQueue {
+	return &workItemQueue{
+		slots:     make(chan struct{}, limit),
+		limit:     limit,
+		itemAdded: make(chan struct{}, 1),
+		itemTaken: make(chan struct{}, 1),
+	}
+}
+
+func notify(signal chan struct{}) {
+	select {
+	case signal <- struct{}{}:
+	default:
+	}
+}
+
+func (q *workItemQueue) idle() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.waiting == 0
+}
+
+func (q *workItemQueue) tryEnqueue(entry queuedWorkItem) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.waiting >= q.limit {
+		return false
+	}
+	q.waiting++
+	q.items = append(q.items, entry)
+	notify(q.itemAdded)
+	return true
+}
+
+// next returns the oldest queued work item, waiting for one if necessary. It
+// reports false once the queue is closed and empty.
+func (q *workItemQueue) next() (queuedWorkItem, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			entry := q.items[0]
+			q.items[0] = queuedWorkItem{}
+			q.items = q.items[1:]
+			if len(q.items) == 0 {
+				q.items = nil
+			}
+			q.mu.Unlock()
+			return entry, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return queuedWorkItem{}, false
+		}
+		<-q.itemAdded
+	}
+}
+
+// taken records that the dispatcher has started or released the item it held.
+func (q *workItemQueue) taken() {
+	q.mu.Lock()
+	q.waiting--
+	q.mu.Unlock()
+	notify(q.itemTaken)
+}
+
+func (q *workItemQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	notify(q.itemAdded)
+}
+
+// dispatch runs process in the background under the processing context, so a
+// graceful drain can still complete in-flight work. When the kind has a free
+// slot and nothing queued, the work item starts at once. Otherwise it joins the
+// kind's FIFO, and the receive loop blocks only while that FIFO is full. If
+// intake is canceled before a slot is free, the work item is abandoned instead.
 // The receive path registers work before exposing it to dispatch.
 func (w *TaskHubGrpcWorker) dispatch(
+	run *grpcWorkerRun,
+	connection *grpcWorkerConnection,
+	queue *workItemQueue,
+	abandon func(context.Context),
+	process func(context.Context) workItemSettlement,
+) error {
+	if queue.idle() {
+		select {
+		case queue.slots <- struct{}{}:
+			return w.startWorkItem(run, connection, queue.slots, abandon, process)
+		default:
+		}
+	}
+
+	queue.startDispatcher.Do(func() {
+		run.dispatchers.Add(1)
+		go func() {
+			defer run.dispatchers.Done()
+			w.runDispatcher(run, queue)
+		}()
+	})
+	entry := queuedWorkItem{connection: connection, abandon: abandon, process: process}
+	// When the backend delivers more of this kind than the worker can hold,
+	// block intake until the dispatcher takes an item or intake stops.
+	for !queue.tryEnqueue(entry) {
+		select {
+		case <-queue.itemTaken:
+		case <-connection.recoveryRequested:
+			connection.finishWorkItem(run)
+			return errSettlementRecovery
+		case <-run.intakeCtx.Done():
+			if connection.isRetired() {
+				// The stream already released this delivery's lease, so there
+				// is nothing to abandon; the backend redelivers it.
+				w.releaseRetiredWorkItem(run, connection)
+				return run.intakeCtx.Err()
+			}
+			defer connection.finishWorkItem(run)
+			abandon(run.processingCtx)
+			return run.intakeCtx.Err()
+		}
+	}
+	return nil
+}
+
+// startWorkItem runs a work item that the receive loop admitted to a free slot.
+// The checks cover retirement, cancellation and recovery racing the free slot,
+// in the same order as admitQueuedWorkItem, so a delivery is gated the same way
+// whether or not it had to queue.
+func (w *TaskHubGrpcWorker) startWorkItem(
 	run *grpcWorkerRun,
 	connection *grpcWorkerConnection,
 	slots chan struct{},
 	abandon func(context.Context),
 	process func(context.Context) workItemSettlement,
 ) error {
-	select {
-	case slots <- struct{}{}:
-	default:
-		// Only register a waiter on the stop channels if admission blocks.
-		// The checks below also cover cancellation racing a free slot.
-		select {
-		case slots <- struct{}{}:
-		case <-connection.recoveryRequested:
-			connection.finishWorkItem(run)
-			return errSettlementRecovery
-		case <-run.intakeCtx.Done():
-			defer connection.finishWorkItem(run)
-			abandon(run.processingCtx)
-			return run.intakeCtx.Err()
-		}
+	if connection.isRetired() {
+		// A delivery that raced the silence timeout arrives on a stream whose
+		// leases are already released; the backend redelivers it.
+		<-slots
+		w.releaseRetiredWorkItem(run, connection)
+		return nil
 	}
-
 	if err := run.intakeCtx.Err(); err != nil {
 		<-slots
 		defer connection.finishWorkItem(run)
@@ -274,6 +430,16 @@ func (w *TaskHubGrpcWorker) dispatch(
 		connection.finishWorkItem(run)
 		return errSettlementRecovery
 	}
+	runWorkItem(run, connection, slots, process)
+	return nil
+}
+
+func runWorkItem(
+	run *grpcWorkerRun,
+	connection *grpcWorkerConnection,
+	slots chan struct{},
+	process func(context.Context) workItemSettlement,
+) {
 	go func() {
 		defer func() {
 			<-slots
@@ -281,7 +447,87 @@ func (w *TaskHubGrpcWorker) dispatch(
 		}()
 		connection.recordSettlement(process(run.processingCtx))
 	}()
-	return nil
+}
+
+// runDispatcher admits one kind's queued work items in delivery order. It exits
+// once the receive loop has stopped for good and closed the queue, after
+// handling every entry still in it.
+func (w *TaskHubGrpcWorker) runDispatcher(run *grpcWorkerRun, queue *workItemQueue) {
+	for {
+		entry, ok := queue.next()
+		if !ok {
+			return
+		}
+		w.admitQueuedWorkItem(run, queue.slots, entry)
+		queue.taken()
+	}
+}
+
+// closeWorkItemQueues stops the dispatchers. Call it only after the receive
+// loop, the only sender, has returned.
+func (run *grpcWorkerRun) closeWorkItemQueues() {
+	for _, queue := range []*workItemQueue{run.orchestrations, run.activities, run.entities} {
+		if queue != nil {
+			queue.close()
+		}
+	}
+}
+
+// admitQueuedWorkItem waits for a slot for a queued work item. If its stream
+// releases its leases first, the backend redelivers the item, so it is released
+// without running or abandoning it.
+func (w *TaskHubGrpcWorker) admitQueuedWorkItem(run *grpcWorkerRun, slots chan struct{}, entry queuedWorkItem) {
+	connection := entry.connection
+	select {
+	case slots <- struct{}{}:
+	default:
+		select {
+		case slots <- struct{}{}:
+		case <-connection.retiredSignal():
+			w.releaseRetiredWorkItem(run, connection)
+			return
+		case <-connection.recoveryRequested:
+			connection.finishWorkItem(run)
+			return
+		case <-run.intakeCtx.Done():
+			w.abandonQueuedWorkItem(run, entry)
+			return
+		}
+	}
+
+	switch {
+	case connection.isRetired():
+		<-slots
+		w.releaseRetiredWorkItem(run, connection)
+	case run.intakeCtx.Err() != nil:
+		<-slots
+		w.abandonQueuedWorkItem(run, entry)
+	case connection.recovering():
+		<-slots
+		connection.finishWorkItem(run)
+	default:
+		runWorkItem(run, connection, slots, entry.process)
+	}
+}
+
+func (w *TaskHubGrpcWorker) releaseRetiredWorkItem(run *grpcWorkerRun, connection *grpcWorkerConnection) {
+	w.logger.Debug("queued work item released without running because its stream's leases ended; the backend redelivers it")
+	connection.finishWorkItem(run)
+}
+
+// abandonQueuedWorkItem abandons in the background so the dispatcher can reach
+// the rest of the queue. The registration keeps the stream open until it ends.
+// A retired stream has already released the lease, so there is nothing to
+// abandon.
+func (w *TaskHubGrpcWorker) abandonQueuedWorkItem(run *grpcWorkerRun, entry queuedWorkItem) {
+	if entry.connection.isRetired() {
+		w.releaseRetiredWorkItem(run, entry.connection)
+		return
+	}
+	go func() {
+		defer entry.connection.finishWorkItem(run)
+		entry.abandon(run.processingCtx)
+	}()
 }
 
 // workItemPrechecker is implemented by executors that can reject a work item
