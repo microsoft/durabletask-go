@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -31,7 +32,31 @@ type propertyBudget struct {
 	count     int
 	bytes     int
 	truncated bool
+	// discarded counts work on properties that did not reach the output: keys that were
+	// dropped or skipped, and values replaced by the placeholder or left out. It is shared
+	// with joined branches so that one conversion does at most maxPropertiesBytes of such work.
+	discarded *int
 }
+
+func (budget *propertyBudget) sharedDiscarded() *int {
+	if budget.discarded == nil {
+		budget.discarded = new(int)
+	}
+	return budget.discarded
+}
+
+func (budget *propertyBudget) discard(n int) {
+	*budget.sharedDiscarded() += n
+}
+
+func (budget *propertyBudget) discardAllowance() int {
+	return maxPropertiesBytes - *budget.sharedDiscarded()
+}
+
+// replacedKeys maps each stored property key that was produced by replacing invalid UTF-8
+// to the raw key it came from. It is kept per failure so that collisions are detected
+// across both property providers.
+type replacedKeys map[string]string
 
 // FromProto converts wire failure details into API-owned failure data.
 func FromProto(details *protos.TaskFailureDetails) *api.FailureDetails {
@@ -94,7 +119,7 @@ func toProto(details *api.FailureDetails, depth int, budget *propertyBudget) *pr
 	if stack := truncateUTF8(details.StackTrace, maxStackTraceBytes); stack != "" {
 		result.StackTrace = wrapperspb.String(stack)
 	}
-	addProperties(result, details.Properties, budget)
+	addProperties(result, details.Properties, budget, replacedKeys{})
 	if depth+1 < api.MaxFailureDetailsDepth {
 		result.InnerFailure = toProto(details.InnerFailure, depth+1, budget)
 	}
@@ -133,12 +158,13 @@ func fromError(
 	if errors.As(err, &marker) {
 		result.IsNonRetriable = marker.NonRetriable()
 	}
+	replaced := replacedKeys{}
 	var propertiesProvider api.DurableTaskErrorPropertiesProvider
 	if errors.As(err, &propertiesProvider) {
-		addProperties(result, propertiesProvider.DurableTaskErrorProperties(), budget)
+		addProperties(result, propertiesProvider.DurableTaskErrorProperties(), budget, replaced)
 	}
 	if provider != nil {
-		addProperties(result, provider.ErrorProperties(err), budget)
+		addProperties(result, provider.ErrorProperties(err), budget, replaced)
 	}
 	if depth+1 >= api.MaxFailureDetailsDepth {
 		return result
@@ -154,7 +180,7 @@ func fromError(
 			result.InnerFailure = fromError(joinedErrors[primary], provider, depth+1, budget)
 		}
 		if len(joinedErrors) > 1 {
-			addAdditionalErrors(result, joinedErrors, primary, provider, depth+1, budget)
+			addAdditionalErrors(result, joinedErrors, primary, provider, depth+1, budget, replaced)
 		}
 		return result
 	}
@@ -197,27 +223,40 @@ func addAdditionalErrors(
 	provider api.ErrorPropertiesProvider,
 	depth int,
 	budget *propertyBudget,
+	replaced replacedKeys,
 ) {
-	values := make([]any, 0, len(joined)-1)
+	const key = "go.additionalErrors"
+	// The meter measures the list as it grows, so no further branches are converted once it
+	// can no longer fit. addProperties then replaces the oversized list with the placeholder.
+	meter := valueConverter{remaining: maxPropertyValueBytes - len(key)}
+	meter.charge(minValueBytes)
+	var values []any
 	for i, err := range joined {
 		if i == primary || err == nil {
 			continue
 		}
-		branchBudget := new(propertyBudget)
-		branch := fromError(err, provider, depth, branchBudget)
-		values = append(values, failureDetailsProperty(branch, 0))
+		branchBudget := &propertyBudget{discarded: budget.sharedDiscarded()}
+		branch := failureDetailsProperty(fromError(err, provider, depth, branchBudget), 0)
+		values = append(values, branch)
+		if meter.charge(minElementFramingBytes) {
+			meter.convert(branch, 1)
+		}
+		if meter.exhausted() {
+			break
+		}
 	}
 	if len(values) == 0 {
 		return
 	}
-	properties := map[string]any{"go.additionalErrors": values}
-	addProperties(details, properties, budget)
+	properties := map[string]any{key: values}
+	addProperties(details, properties, budget, replaced)
 }
 
 func addProperties(
 	details *protos.TaskFailureDetails,
 	properties map[string]any,
 	budget *propertyBudget,
+	replaced replacedKeys,
 ) {
 	if len(properties) == 0 {
 		return
@@ -228,15 +267,73 @@ func addProperties(
 	}
 	sort.Strings(keys)
 	truncated := false
-	for _, key := range keys {
-		value := valueToProto(properties[key], 0)
-		size := len(key) + proto.Size(value)
-		if size > maxPropertyValueBytes {
+	for _, rawKey := range keys {
+		if len(rawKey) > budget.discardAllowance() {
+			// Skipped without validating or replacing the key, so many oversized or colliding
+			// keys stay cheap. A valid spelling of a key stored under a replaced spelling still
+			// evicts that value. The check compares only against the stored replaced keys, at most
+			// maxPropertyCount of them, and compares bytes only when the lengths match.
+			if evictReplaced(details, budget, replaced, rawKey) {
+				budget.discard(len(rawKey))
+			}
+			truncated = true
+			continue
+		}
+		key := replaceInvalidUTF8(rawKey)
+		if key != rawKey {
+			if _, ok := properties[key]; ok {
+				// The valid spelling in the same map wins.
+				budget.discard(len(rawKey))
+				truncated = true
+				continue
+			}
+		}
+		oldValue, exists := details.GetProperties()[key]
+		if exists {
+			oldRaw, oldReplaced := replaced[key]
+			if !oldReplaced {
+				oldRaw = key
+			}
+			if oldRaw != rawKey {
+				// Two spellings collided after replacement. A replaced spelling never overwrites
+				// a stored key. A valid spelling removes the value stored under a replaced one,
+				// even if its own value does not fit.
+				truncated = true
+				if key != rawKey {
+					budget.discard(len(rawKey))
+					continue
+				}
+				evictReplaced(details, budget, replaced, key)
+				exists = false
+			}
+		}
+		if !exists && budget.count >= maxPropertyCount {
+			// No slot for a new key, so its value isn't converted. Overrides and evictions of
+			// stored keys need no new slot, so later keys are still processed.
+			budget.discard(len(rawKey))
+			truncated = true
+			continue
+		}
+		converter := valueConverter{remaining: maxPropertyValueBytes - len(key)}
+		value := converter.convert(properties[rawKey], 0)
+		if converter.collided {
+			truncated = true
+		}
+		size := 0
+		if !converter.exhausted() {
+			size = len(key) + proto.Size(value)
+		}
+		if converter.exhausted() || size > maxPropertyValueBytes {
+			budget.discard(converter.used)
 			value = structpb.NewStringValue("<property value truncated>")
 			size = len(key) + proto.Size(value)
 			truncated = true
+			if size > maxPropertyValueBytes {
+				// The key is too long for even the placeholder.
+				budget.discard(len(rawKey))
+				continue
+			}
 		}
-		oldValue, exists := details.GetProperties()[key]
 		oldSize := 0
 		if exists {
 			oldSize = len(key) + proto.Size(oldValue)
@@ -245,15 +342,21 @@ func addProperties(
 		if exists {
 			countDelta = 0
 		}
-		if budget.count+countDelta > maxPropertyCount ||
-			budget.bytes-oldSize+size > maxPropertiesBytes {
+		if budget.bytes-oldSize+size > maxPropertiesBytes {
+			// Skip a property that does not fit so that later, smaller ones are still kept.
+			budget.discard(len(rawKey) + converter.used)
 			truncated = true
-			break
+			continue
 		}
 		if details.Properties == nil {
 			details.Properties = make(map[string]*structpb.Value)
 		}
 		details.Properties[key] = value
+		if key != rawKey {
+			replaced[key] = rawKey
+		} else {
+			delete(replaced, key)
+		}
 		budget.count += countDelta
 		budget.bytes = budget.bytes - oldSize + size
 	}
@@ -265,6 +368,22 @@ func addProperties(
 		details.Properties[propertiesTruncatedKey] = structpb.NewBoolValue(true)
 		budget.truncated = true
 	}
+}
+
+// evictReplaced removes the value stored under key if it came from a replaced spelling, and
+// reports whether it did. key must be a stored key's valid spelling for a match.
+func evictReplaced(details *protos.TaskFailureDetails, budget *propertyBudget, replaced replacedKeys, key string) bool {
+	for stored := range replaced {
+		if len(stored) != len(key) || stored != key {
+			continue
+		}
+		budget.count--
+		budget.bytes -= len(key) + proto.Size(details.Properties[key])
+		delete(details.Properties, key)
+		delete(replaced, key)
+		return true
+	}
+	return false
 }
 
 func failureDetailsProperty(details *protos.TaskFailureDetails, depth int) map[string]any {
@@ -294,9 +413,54 @@ func failureDetailsProperty(details *protos.TaskFailureDetails, depth int) map[s
 	return result
 }
 
-func valueToProto(value any, depth int) *structpb.Value {
+const (
+	minValueBytes          = 2
+	minElementFramingBytes = 2
+	minFieldFramingBytes   = 4
+)
+
+// valueConverter converts a property value while charging a lower bound on its encoded size
+// against the property's byte limit. Every value, including an empty container, encodes at
+// least a kind tag and one more byte. A list element adds a tag and length, and a map field
+// adds the tags and lengths of its entry and key plus the key bytes. Strings are charged
+// their length. Once the charges exceed the limit, the value cannot fit, so conversion stops
+// instead of doing work that grows with the input. Keys dropped by a collision are charged
+// too, which can only stop conversion early.
+type valueConverter struct {
+	remaining int
+	// used counts the work done: the bytes charged, plus the key lists collected for maps.
+	used     int
+	collided bool
+}
+
+func (c *valueConverter) exhausted() bool {
+	return c.remaining < 0
+}
+
+func (c *valueConverter) charge(n int) bool {
+	c.used += n
+	c.remaining -= n
+	return !c.exhausted()
+}
+
+// text replaces invalid UTF-8 in s. Replacement never shortens a string, so a string longer
+// than the remaining budget cannot fit and is not copied.
+func (c *valueConverter) text(s string) string {
+	if len(s) > c.remaining {
+		c.remaining = -1
+		return ""
+	}
+	s = replaceInvalidUTF8(s)
+	c.charge(len(s))
+	return s
+}
+
+func (c *valueConverter) convert(value any, depth int) *structpb.Value {
+	if !c.charge(minValueBytes) {
+		return nil
+	}
 	if depth >= 16 {
-		return structpb.NewStringValue("<property nesting truncated>")
+		return structpb.NewStringValue(c.text("<property nesting truncated>"))
 	}
 	reflected := reflect.ValueOf(value)
 	for reflected.IsValid() && (reflected.Kind() == reflect.Interface || reflected.Kind() == reflect.Pointer) {
@@ -311,11 +475,11 @@ func valueToProto(value any, depth int) *structpb.Value {
 	case bool:
 		return structpb.NewBoolValue(typed)
 	case string:
-		return structpb.NewStringValue(typed)
+		return structpb.NewStringValue(c.text(typed))
 	case time.Time:
 		return structpb.NewStringValue("dt:" + typed.Format(time.RFC3339Nano))
 	case fmt.Stringer:
-		return structpb.NewStringValue(typed.String())
+		return structpb.NewStringValue(c.text(typed.String()))
 	}
 
 	if !reflected.IsValid() {
@@ -325,7 +489,7 @@ func valueToProto(value any, depth int) *structpb.Value {
 	case reflect.Bool:
 		return structpb.NewBoolValue(reflected.Bool())
 	case reflect.String:
-		return structpb.NewStringValue(reflected.String())
+		return structpb.NewStringValue(c.text(reflected.String()))
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return structpb.NewNumberValue(float64(reflected.Int()))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
@@ -338,38 +502,111 @@ func valueToProto(value any, depth int) *structpb.Value {
 		return structpb.NewNumberValue(number)
 	case reflect.Map:
 		if reflected.Type().Key().Kind() != reflect.String {
-			return structpb.NewStringValue(fmt.Sprint(value))
+			return structpb.NewStringValue(c.text(fmt.Sprint(value)))
 		}
+		if reflected.Len() > c.remaining/(minFieldFramingBytes+minValueBytes) {
+			c.remaining = -1
+			return nil
+		}
+		// Sorting needs every key before any is charged, so the key list is counted as work
+		// up front. Its length is already bounded by the check above.
+		c.used += reflected.Len() * (minFieldFramingBytes + minValueBytes)
 		keys := make([]string, 0, reflected.Len())
 		for _, key := range reflected.MapKeys() {
 			keys = append(keys, key.String())
 		}
 		sort.Strings(keys)
-		fields := make(map[string]*structpb.Value, len(keys))
-		for _, key := range keys {
-			mapKey := reflect.ValueOf(key).Convert(reflected.Type().Key())
-			fields[key] = valueToProto(reflected.MapIndex(mapKey).Interface(), depth+1)
+		fields := make(map[string]*structpb.Value)
+		for _, rawKey := range keys {
+			key := c.text(rawKey)
+			if c.exhausted() || !c.charge(minFieldFramingBytes) {
+				return nil
+			}
+			if key != rawKey {
+				// Distinct keys only collide after replacement. The valid spelling wins, so its
+				// replaced spellings are skipped before their values are converted. Among
+				// replaced spellings, the first in sorted order is kept.
+				_, exists := fields[key]
+				if exists || reflected.MapIndex(reflect.ValueOf(key).Convert(reflected.Type().Key())).IsValid() {
+					c.collided = true
+					continue
+				}
+			}
+			mapKey := reflect.ValueOf(rawKey).Convert(reflected.Type().Key())
+			field := c.convert(reflected.MapIndex(mapKey).Interface(), depth+1)
+			if c.exhausted() {
+				return nil
+			}
+			fields[key] = field
 		}
 		return structpb.NewStructValue(&structpb.Struct{Fields: fields})
 	case reflect.Array, reflect.Slice:
-		values := make([]*structpb.Value, reflected.Len())
+		if reflected.Len() > c.remaining/(minElementFramingBytes+minValueBytes) {
+			c.remaining = -1
+			return nil
+		}
+		// Grown as elements are accepted, so a rejected element doesn't waste a full reservation.
+		var values []*structpb.Value
 		for i := 0; i < reflected.Len(); i++ {
-			values[i] = valueToProto(reflected.Index(i).Interface(), depth+1)
+			if !c.charge(minElementFramingBytes) {
+				return nil
+			}
+			value := c.convert(reflected.Index(i).Interface(), depth+1)
+			if c.exhausted() {
+				return nil
+			}
+			values = append(values, value)
 		}
 		return structpb.NewListValue(&structpb.ListValue{Values: values})
 	default:
-		return structpb.NewStringValue(fmt.Sprint(value))
+		return structpb.NewStringValue(c.text(fmt.Sprint(value)))
 	}
 }
 
+// truncateUTF8 caps value at limit bytes and replaces invalid UTF-8. It cuts the input to the
+// limit before replacing, so the work is bounded by the limit rather than the input size.
 func truncateUTF8(value string, limit int) string {
-	if len(value) <= limit {
+	const marker = "\n... truncated"
+	truncated := len(value) > limit
+	if truncated {
+		value = runePrefix(value, limit-len(marker))
+	}
+	if !utf8.ValidString(value) {
+		value = replaceInvalidUTF8(value)
+		if len(value) > limit {
+			truncated = true
+		}
+		if truncated {
+			value = runePrefix(value, limit-len(marker))
+		}
+	}
+	if truncated {
+		value += marker
+	}
+	return value
+}
+
+// runePrefix returns at most n bytes of value without splitting a valid rune.
+func runePrefix(value string, n int) string {
+	if len(value) <= n {
 		return value
 	}
-	const marker = "\n... truncated"
-	limit -= len(marker)
-	for limit > 0 && !utf8.RuneStart(value[limit]) {
-		limit--
+	for back := 0; n > 0 && back < utf8.UTFMax-1 && !utf8.RuneStart(value[n]); back++ {
+		n--
 	}
-	return value[:limit] + marker
+	return value[:n]
+}
+
+// replaceInvalidUTF8 replaces each byte that is not part of a valid UTF-8 sequence with U+FFFD,
+// matching how range decodes a string. The result is never shorter than value.
+func replaceInvalidUTF8(value string) string {
+	if utf8.ValidString(value) {
+		return value
+	}
+	var builder strings.Builder
+	builder.Grow(len(value) + 2*utf8.UTFMax)
+	for _, r := range value {
+		builder.WriteRune(r)
+	}
+	return builder.String()
 }
